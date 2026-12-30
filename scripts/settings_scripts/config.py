@@ -159,8 +159,8 @@ class Setting:
 
     # validate setting name for correct format and uniqueness
     def _get_valid_name(self, name: str) -> str:
-        if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', name):
-            raise ValueError(f"'{name}' cannot be used as setting name - invalid character")
+        if not re.match(r'^[a-z_][a-z0-9_]*$', name):
+            raise ValueError(f"'{name}' cannot be used as setting name - only lower case letters, digits and _")
         if name in Setting.__written_settings:
             raise ValueError(f"'{name}' cannot be used as setting name - already exists")
         Setting.__written_settings.add(name)

@@ -1,6 +1,9 @@
 // Generated registry entries are maintained by scripts/generate_settings.py.
 #include "duckdb/main/config.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/settings.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 
@@ -51,7 +54,7 @@ namespace duckdb {
 #define FINAL_ALIAS                                                                                                    \
 	{ nullptr, nullptr }
 
-static const ConfigurationOption internal_options[] = {
+static constexpr ConfigurationOption internal_options[] = {
 
     DUCKDB_GLOBAL(AccessModeSetting),
     DUCKDB_LOCAL(ActiveGrammarExtensionsSetting),
@@ -267,7 +270,7 @@ static const ConfigurationOption internal_options[] = {
     DUCKDB_SETTING(ZstdMinStringLengthSetting),
     FINAL_SETTING};
 
-static const ConfigurationAlias setting_aliases[] = {
+static constexpr ConfigurationAlias setting_aliases[] = {
     DUCKDB_SETTING_ALIAS("__delta_only_variant_encoding_enabled", DebugDeltaOnlyVariantEncodingEnabledSetting),
     DUCKDB_SETTING_ALIAS("enable_caching_operators", EnableCachingOperatorsSetting),
     DUCKDB_SETTING_ALIAS("force_bitpacking_mode", ForceBitpackingModeSetting),
@@ -332,24 +335,53 @@ optional_ptr<const ConfigurationAlias> DBConfig::GetAliasByIndex(idx_t target_in
 	return setting_aliases + target_index;
 }
 
-static optional_ptr<const ConfigurationOption> FindOptionByName(const Identifier &name) {
-	for (idx_t index = 0; internal_options[index].name; index++) {
-		if (internal_options[index].name == name) {
-			return internal_options + index;
+static constexpr const char *GetName(const ConfigurationOption &option) {
+	return option.name;
+}
+
+static constexpr const char *GetName(const ConfigurationAlias &alias) {
+	return alias.alias;
+}
+
+template <class T, idx_t N>
+static constexpr bool HasSortedNames(const T (&entries)[N]) {
+	for (idx_t index = 0; index + 1 < N; index++) {
+		const std::string_view name = GetName(entries[index]);
+		for (auto c : name) {
+			if (c >= 'A' && c <= 'Z') {
+				return false;
+			}
+		}
+		if (index > 0 && std::string_view(GetName(entries[index - 1])) >= name) {
+			return false;
 		}
 	}
-	return nullptr;
+	return !GetName(entries[N - 1]);
+}
+
+template <class T, idx_t N>
+static optional_ptr<const T> FindByName(const T (&entries)[N], const string &lower_name) {
+	auto end = entries + N - 1;
+	auto entry = std::lower_bound(entries, end, lower_name, [](const T &entry, const string &name) {
+		return GetName(entry) < std::string_view(name);
+	});
+	if (entry == end || lower_name != GetName(*entry)) {
+		return nullptr;
+	}
+	return entry;
 }
 
 optional_ptr<const ConfigurationOption> DBConfig::GetOptionByName(const Identifier &name) {
-	auto option = FindOptionByName(name);
+	static_assert(HasSortedNames(internal_options) && HasSortedNames(setting_aliases),
+	              "names must be in lower case and sorted: edit src/common/settings.json and run make generate-files");
+	const auto lower_name = name.IsSet() ? StringUtil::Lower(name.GetIdentifierName()) : string();
+	auto option = FindByName(internal_options, lower_name);
 	if (option) {
 		return option;
 	}
-	for (idx_t index = 0; setting_aliases[index].alias; index++) {
-		if (setting_aliases[index].alias == name) {
-			return FindOptionByName(setting_aliases[index].setting_name);
-		}
+	auto alias = FindByName(setting_aliases, lower_name);
+	if (alias) {
+		return FindByName(internal_options, alias->setting_name);
 	}
 	return nullptr;
 }

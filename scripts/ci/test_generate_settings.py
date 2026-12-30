@@ -85,6 +85,26 @@ class TestSettingGeneration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unknown setting section'):
             generate_header_contents([make_setting('bad_section', 0, 'unknown_section')])
 
+    def test_names_have_to_be_lower_case(self):
+        arguments = dict(
+            description='A test setting',
+            sql_type='BOOLEAN',
+            scope=None,
+            internal_setting=None,
+            on_callbacks=[],
+            custom_implementation=False,
+            struct_name='',
+            default_scope='GLOBAL',
+            default_value='false',
+            conditional_defaults=None,
+            section='http',
+        )
+        setting = config.Setting(name='lower_case_1', aliases=['lower_case_alias'], **arguments)
+        self.assertEqual((setting.name, setting.aliases), ('lower_case_1', ['lower_case_alias']))
+        for name, aliases in [('Upper_case', []), ('lower_case_2', ['alias_With_upper_case']), ('acc\u00e9nt', [])]:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'cannot be used as setting name'):
+                config.Setting(name=name, aliases=aliases, **arguments)
+
     def test_enum_forward_declaration_preserves_underlying_type(self):
         setting = make_setting('window', 0)
         setting.return_type = 'WindowAggregationMode'

@@ -7,7 +7,7 @@ from .config import (
 )
 
 # markers
-START_MARKER = r'static const ConfigurationOption internal_options\[\] = \{\n'
+START_MARKER = r'static constexpr ConfigurationOption internal_options\[\] = \{\n'
 END_MARKER = r',\s*FINAL_ALIAS};'
 
 
@@ -47,7 +47,7 @@ def generate_scope_code(file):
 
     new_array_section = ',\n    '.join([x[1] for x in new_entries])
     new_array_section += ',    FINAL_SETTING};\n\n'
-    new_array_section += 'static const ConfigurationAlias setting_aliases[] = {'
+    new_array_section += 'static constexpr ConfigurationAlias setting_aliases[] = {'
     new_array_section += ',\n    '.join([x[1] for x in new_aliases])
 
     return before_array + new_array_section + after_array

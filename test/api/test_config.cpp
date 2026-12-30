@@ -426,6 +426,31 @@ TEST_CASE("Test DB config configuration", "[api]") {
 	}
 }
 
+TEST_CASE("Test finding a setting by its name", "[api]") {
+	auto find = [](const string &name) -> string {
+		auto option = DBConfig::GetOptionByName(Identifier(name));
+		return option ? option->name : "";
+	};
+	for (auto &option : DBConfig::GetOptions()) {
+		const string name = option.name;
+		REQUIRE(find(name) == name);
+		REQUIRE(find(StringUtil::Upper(name)) == name);
+		REQUIRE(find(name + "!").empty());
+		REQUIRE(find("!" + name).empty());
+	}
+	for (auto &alias : DBConfig::GetAliases()) {
+		REQUIRE(find(alias.alias) == alias.setting_name);
+		REQUIRE(find(StringUtil::Upper(alias.alias)) == alias.setting_name);
+	}
+	REQUIRE(find("").empty());
+	REQUIRE(find("TimeZone").empty());
+	REQUIRE(find("access_mod").empty());
+	REQUIRE(find("zzz").empty());
+	REQUIRE(find(string("threads\0", 8)).empty());
+	REQUIRE(find("thre\xC3\xA4ds").empty());
+	REQUIRE(DBConfig::GetOptionByName(Identifier()) == nullptr);
+}
+
 TEST_CASE("Test allowed options", "[api]") {
 	identifier_map_t<Value> config_dict;
 	string option;
