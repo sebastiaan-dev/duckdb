@@ -1,0 +1,234 @@
+# name: test/sql/prepared/prepared_insert_cast_values.test
+# description: A prepared INSERT gives values that have to be cast the same result and errors as a direct INSERT
+# group: [prepared]
+
+statement ok
+CREATE TABLE t(i INTEGER);
+
+# errors
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1);
+
+statement error
+EXECUTE p(5000000000);
+----
+<REGEX>:.*Conversion Error.*5000000000.*out of range.*
+
+statement error
+EXECUTE p('abc'::VARCHAR);
+----
+<REGEX>:.*Conversion Error.*Could not convert string 'abc' to INT32.*
+
+statement error
+EXECUTE p(DATE '2020-01-01');
+----
+<REGEX>:.*Conversion Error.*Unimplemented type for cast.*
+
+statement ok
+EXECUTE p(5::BIGINT);
+
+query I
+SELECT i FROM t;
+----
+5
+
+# untyped parameters
+statement ok
+CREATE TABLE uses(i BIGINT, s VARCHAR);
+
+statement ok
+PREPARE uses_sum AS INSERT INTO uses VALUES ($1 + 1, 'sum');
+
+statement ok
+EXECUTE uses_sum(2147483647::BIGINT);
+
+statement ok
+PREPARE uses_type AS INSERT INTO uses VALUES (0, typeof($1));
+
+statement ok
+EXECUTE uses_type(1::BIGINT);
+
+statement ok
+EXECUTE uses_type(1::DOUBLE);
+
+statement ok
+PREPARE uses_twice AS INSERT INTO uses VALUES ($1, typeof($1));
+
+statement ok
+EXECUTE uses_twice(3::DOUBLE);
+
+statement ok
+PREPARE uses_twice_reversed AS INSERT INTO uses(s, i) VALUES (typeof($1), $1);
+
+statement ok
+EXECUTE uses_twice_reversed(4::DOUBLE);
+
+statement ok
+PREPARE uses_rows AS INSERT INTO uses VALUES ($1, 'a'), ($1, 'b'), ($2, $2);
+
+statement ok
+EXECUTE uses_rows(5::DOUBLE, 6.5::DOUBLE);
+
+statement ok
+CREATE MACRO kind(x) AS typeof(x);
+
+statement ok
+PREPARE uses_macro AS INSERT INTO uses VALUES ($1, kind($2));
+
+statement ok
+EXECUTE uses_macro(7::DOUBLE, 1::UTINYINT);
+
+query II
+SELECT i, s FROM uses ORDER BY rowid;
+----
+2147483648	sum
+0	BIGINT
+0	DOUBLE
+3	DOUBLE
+4	DOUBLE
+5	a
+5	b
+6	6.5
+7	UTINYINT
+
+statement ok
+PREPARE no_target AS SELECT typeof(x) FROM (VALUES (1), ($1)) v(x);
+
+query I
+EXECUTE no_target(1.5::DOUBLE);
+----
+DOUBLE
+DOUBLE
+
+# other parts of an INSERT
+statement ok
+CREATE TABLE parts(k INTEGER PRIMARY KEY, d INTEGER DEFAULT 7, g INTEGER GENERATED ALWAYS AS (k * 2), n VARCHAR NOT NULL);
+
+statement ok
+PREPARE parts_default AS INSERT INTO parts VALUES ($1, DEFAULT, $2), ($3, $4, 'row') RETURNING k, d, g, n;
+
+query IIII
+EXECUTE parts_default(1::BIGINT, 10::BIGINT, 2::BIGINT, 8::BIGINT);
+----
+1	7	2	10
+2	8	4	row
+
+query IIII
+EXECUTE parts_default('3', DATE '2020-01-01', 4.0, NULL);
+----
+3	7	6	2020-01-01
+4	NULL	8	row
+
+statement error
+EXECUTE parts_default(5::BIGINT, NULL, 6::BIGINT, 8::BIGINT);
+----
+<REGEX>:.*Constraint Error.*NOT NULL constraint failed: parts.n.*
+
+statement error
+EXECUTE parts_default(1::BIGINT, 'x', 6::BIGINT, 8::BIGINT);
+----
+<REGEX>:.*Constraint Error.*Duplicate key "k: 1".*
+
+statement ok
+PREPARE parts_conflict AS INSERT INTO parts(k, d, n) VALUES ($1, $2, 'conflict') ON CONFLICT (k) DO UPDATE SET d = excluded.d + $3;
+
+statement ok
+EXECUTE parts_conflict(1::BIGINT, 20::BIGINT, 1::BIGINT);
+
+statement ok
+EXECUTE parts_conflict(9::BIGINT, 30::BIGINT, 1::BIGINT);
+
+query III
+SELECT k, d, n FROM parts ORDER BY k;
+----
+1	21	10
+2	8	row
+3	7	2020-01-01
+4	NULL	row
+9	30	conflict
+
+statement ok
+CREATE TABLE times(i INTEGER, ts TIMESTAMP);
+
+statement ok
+PREPARE times_now AS INSERT INTO times VALUES ($1, current_timestamp::TIMESTAMP);
+
+statement ok
+EXECUTE times_now(1::BIGINT);
+
+sleep 2 milliseconds
+
+statement ok
+EXECUTE times_now(2::BIGINT);
+
+query I
+SELECT count(DISTINCT ts) FROM times;
+----
+2
+
+# variables
+statement ok
+CREATE TABLE variables(i INTEGER);
+
+statement ok
+PREPARE from_variable AS INSERT INTO variables VALUES ($x);
+
+statement ok
+SET VARIABLE x = 5::BIGINT;
+
+statement ok
+EXECUTE from_variable;
+
+statement ok
+SET VARIABLE x = '6';
+
+statement ok
+EXECUTE from_variable;
+
+query I
+SELECT i FROM variables ORDER BY i;
+----
+5
+6
+
+# nested types and enums
+statement ok
+CREATE TYPE mood AS ENUM ('ok', 'sad');
+
+statement ok
+CREATE TABLE nested(l INTEGER[], s STRUCT(a INTEGER, b VARCHAR), m mood, d DECIMAL(5, 2));
+
+statement ok
+PREPARE nested_values AS INSERT INTO nested VALUES ($1, $2, $3, $4);
+
+statement ok
+EXECUTE nested_values([1.4, NULL], {'b': 2, 'a': '1'}, 'sad'::VARCHAR, 1.236::DOUBLE);
+
+statement ok
+EXECUTE nested_values('[3]'::VARCHAR, NULL, NULL, '123.456'::VARCHAR);
+
+query IIII
+SELECT * FROM nested ORDER BY rowid;
+----
+[1, NULL]	{'a': 1, 'b': 2}	sad	1.24
+[3]	NULL	NULL	123.46
+
+statement error
+EXECUTE nested_values([1], {'c': 1}, 'ok', 1);
+----
+<REGEX>:.*Binder Error.*at least one matching member.*
+
+statement error
+EXECUTE nested_values([5000000000], NULL, 'ok', 1);
+----
+<REGEX>:.*Conversion Error.*5000000000.*out of range.*
+
+statement error
+EXECUTE nested_values([1], NULL, 'unknown'::VARCHAR, 1);
+----
+<REGEX>:.*Conversion Error.*Could not convert string 'unknown'.*
+
+query I
+SELECT count(*) FROM nested;
+----
+2

@@ -2,6 +2,7 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 
@@ -197,6 +198,23 @@ optional_ptr<ExpressionListRef> InsertQueryNode::GetValuesList() const {
 		return nullptr;
 	}
 	return &node.from_table->Cast<ExpressionListRef>();
+}
+
+bool InsertQueryNode::HasPlainValues() const {
+	auto values_list = GetValuesList();
+	if (!values_list || !cte_map.Empty()) {
+		return false;
+	}
+	for (auto &row : values_list->values) {
+		for (auto &value : row) {
+			const auto expression_class = value->GetExpressionClass();
+			if (expression_class != ExpressionClass::PARAMETER && expression_class != ExpressionClass::DEFAULT &&
+			    !ConstantExpression::BindsWithoutSettings(*value)) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 } // namespace duckdb

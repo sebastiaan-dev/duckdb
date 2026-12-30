@@ -42,6 +42,8 @@ public:
 	//! Builds the parsed expression for a value: a literal when it re-binds to the same value, the constructor
 	//! call the parser produces for a nested value, or a cast otherwise
 	DUCKDB_API static unique_ptr<ParsedExpression> FromValue(const Value &value);
+	//! Whether the expression is a literal that binds to the same value under all settings
+	static bool BindsWithoutSettings(const ParsedExpression &expr);
 	//! Whether SQL needs a value constructor to preserve the type's metadata
 	DUCKDB_API static bool RequiresTypeWitness(const LogicalType &type);
 

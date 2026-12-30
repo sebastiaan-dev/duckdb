@@ -9,7 +9,9 @@
 #include "duckdb/main/context.hpp"
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
@@ -1285,6 +1287,261 @@ TEST_CASE("An EXECUTE after a search path change checks the depth of the stateme
 	// the statement is as deep as the limit allows, which the prepare around it must not count
 	auto result = con.Query("EXECUTE p");
 	REQUIRE(CHECK_COLUMN(result, 0, {2}));
+}
+
+static string ErrorWithoutLocation(QueryResult &result) {
+	auto &message = result.GetErrorObject().RawMessage();
+	return message.substr(0, message.find("LINE 1"));
+}
+
+TEST_CASE("A prepared INSERT casts values of other types as a direct INSERT does", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.post_bind_function = CountPostBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TYPE mood AS ENUM ('ok', 'sad')"));
+
+	vector<string> column_types {"TINYINT",
+	                             "UBIGINT",
+	                             "HUGEINT",
+	                             "DOUBLE",
+	                             "DECIMAL(5, 2)",
+	                             "BOOLEAN",
+	                             "VARCHAR",
+	                             "DATE",
+	                             "TIMESTAMP",
+	                             "TIMESTAMPTZ",
+	                             "INTERVAL",
+	                             "BLOB",
+	                             "UUID",
+	                             "mood",
+	                             "INTEGER[]",
+	                             "INTEGER[2]",
+	                             "STRUCT(a INTEGER, b VARCHAR)",
+	                             "UNION(i INTEGER, s VARCHAR)",
+	                             "VARIANT"};
+	vector<Value> values {Value::BIGINT(-1),
+	                      Value::BIGINT(300),
+	                      Value::UTINYINT(1),
+	                      Value::DOUBLE(2.5),
+	                      Value::DOUBLE(1e300),
+	                      Value::DECIMAL(int64_t(12345), 10, 3),
+	                      Value::BOOLEAN(true),
+	                      Value(),
+	                      Value(LogicalType::DOUBLE),
+	                      Value(" 42 "),
+	                      Value("sad"),
+	                      Value("2024-02-29"),
+	                      Value("2024-02-29 12:34:56+02"),
+	                      Value("3 days"),
+	                      Value("6d3d2541-5a9e-4f0a-8a62-5e2f1a7c1f11"),
+	                      Value("[1, 2]"),
+	                      Value("{'a': 3, 'b': x}"),
+	                      Value::DATE(2024, 2, 29),
+	                      Value::TIMESTAMP(2024, 2, 29, 1, 2, 3, 4),
+	                      Value::BLOB("\\x01"),
+	                      Value::LIST({Value::BIGINT(4), Value(LogicalType::BIGINT)}),
+	                      Value::LIST({Value("5"), Value("six")}),
+	                      Value::STRUCT({{"b", Value::INTEGER(1)}, {"a", Value("2")}}),
+	                      Value::STRUCT({{"c", Value::INTEGER(1)}})};
+	for (auto &column_type : column_types) {
+		REQUIRE_NO_FAIL(con.Query("CREATE OR REPLACE TABLE expected(v " + column_type + ")"));
+		REQUIRE_NO_FAIL(con.Query("CREATE OR REPLACE TABLE actual(v " + column_type + ")"));
+		auto insert = con.Prepare("INSERT INTO actual VALUES ($1)");
+		REQUIRE(!insert->HasError());
+		idx_t inserted = 0;
+		for (auto &value : values) {
+			INFO(column_type << " <- " << value.type().ToString() << " " << value.ToString());
+			vector<Value> arguments {value};
+			auto expected = con.Submit("INSERT INTO expected VALUES ($1)", arguments);
+			if (!expected->HasError()) {
+				expected->Complete();
+			}
+			post_binds = 0;
+			auto actual = insert->Execute(arguments);
+			REQUIRE(actual->HasError() == expected->HasError());
+			if (actual->HasError()) {
+				REQUIRE(actual->GetErrorObject().Type() == expected->GetErrorObject().Type());
+				REQUIRE(ErrorWithoutLocation(*actual) == ErrorWithoutLocation(*expected));
+			} else {
+				REQUIRE(post_binds == 0);
+				inserted++;
+			}
+		}
+		REQUIRE(inserted >= 3);
+		auto result = con.Query("SELECT count(*) FROM (SELECT rowid, v::VARCHAR, typeof(v) FROM expected EXCEPT ALL "
+		                        "SELECT rowid, v::VARCHAR, typeof(v) FROM actual)");
+		REQUIRE(CHECK_COLUMN(result, 0, {0}));
+		result = con.Query("SELECT count(*) FROM actual");
+		REQUIRE(CHECK_COLUMN(result, 0, {Value::BIGINT(NumericCast<int64_t>(inserted))}));
+	}
+}
+
+TEST_CASE("Only an INSERT of plain values into a plain table keeps its plan for values of other types", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.post_bind_function = CountPostBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	Connection other(db);
+
+	auto binds = [&](PreparedStatement &prepared, vector<Value> values) {
+		post_binds = 0;
+		REQUIRE_NO_FAIL(prepared.Execute(values));
+		return post_binds != 0;
+	};
+	auto keeps_plan = [&](const string &insert, vector<Value> values) {
+		auto prepared = con.Prepare(insert);
+		REQUIRE(!prepared->HasError());
+		return !binds(*prepared, values);
+	};
+	const auto one = Value::BIGINT(1);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER, s VARCHAR, d DECIMAL(3, 1), b BOOLEAN)"));
+	REQUIRE(keeps_plan("INSERT INTO t VALUES ($1, $2, $3, $4)", {one, one, one, one}));
+	REQUIRE(keeps_plan("INSERT INTO t VALUES ($1, $2, $3, $4)", {1, "exact", one, Value()}));
+	REQUIRE(keeps_plan("INSERT INTO t(s, i) VALUES ($1, $2), ($3, 7), ('literal', $4)", {one, one, one, one}));
+	REQUIRE(keeps_plan("INSERT INTO t(i, b) VALUES ($1, true)", {one}));
+	// literals that depend on settings or casts
+	REQUIRE(!keeps_plan("INSERT INTO t(i, s) VALUES ($1, 7)", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, s) VALUES ($1, NULL)", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, d) VALUES ($1, 10.5)", {one}));
+	// other expressions
+	REQUIRE(!keeps_plan("INSERT INTO t(i) VALUES ($1 + 1)", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, s) VALUES ($1, typeof(NULL))", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, s) VALUES ($1, $1)", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i) SELECT $1::INTEGER", {one}));
+	// other parts of the statement
+	REQUIRE(!keeps_plan("INSERT INTO t(i) VALUES ($1) RETURNING i", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i) VALUES ($1) LIMIT 1", {one}));
+	REQUIRE(!keeps_plan("WITH unused AS (SELECT 42) INSERT INTO t(i) VALUES ($1)", {one}));
+
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE keys(k INTEGER PRIMARY KEY, u INTEGER UNIQUE, n INTEGER NOT NULL)"));
+	REQUIRE(keeps_plan("INSERT INTO keys VALUES ($1, $2, $3)", {one, one, one}));
+	REQUIRE(!keeps_plan("INSERT INTO keys VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", {one, one, one}));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE referencing(k INTEGER REFERENCES keys(k))"));
+	REQUIRE(keeps_plan("INSERT INTO referencing VALUES ($1)", {one}));
+	REQUIRE_NO_FAIL(con.Query("CREATE TEMP TABLE temporary(i INTEGER)"));
+	REQUIRE(keeps_plan("INSERT INTO temporary VALUES ($1)", {one}));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE literals(i INTEGER, a INTEGER DEFAULT 7, s VARCHAR DEFAULT 'x', b BOOLEAN "
+	                          "DEFAULT true, l BIGINT DEFAULT 7)"));
+	REQUIRE(keeps_plan("INSERT INTO literals(i, l) VALUES ($1, $2)", {one, 1}));
+	REQUIRE(keeps_plan("INSERT INTO literals(i, a, l) VALUES ($1, DEFAULT, $2)", {one, 1}));
+	REQUIRE(!keeps_plan("INSERT INTO literals(i) VALUES ($1)", {one}));
+
+	// tables that do more than store the values
+	for (auto &definition : {"i INTEGER, g INTEGER GENERATED ALWAYS AS (i + 1)", "i INTEGER CHECK (i > 0)",
+	                         "i INTEGER, d INTEGER DEFAULT (1 + 1)", "i INTEGER, d DOUBLE DEFAULT random()",
+	                         "i INTEGER, d DECIMAL(2, 1) DEFAULT 1.5"}) {
+		REQUIRE_NO_FAIL(con.Query("CREATE OR REPLACE TABLE more(" + string(definition) + ")"));
+		REQUIRE(!keeps_plan("INSERT INTO more(i) VALUES ($1)", {one}));
+	}
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE fires(i INTEGER)"));
+	REQUIRE_NO_FAIL(
+	    con.Query("CREATE TRIGGER fire AFTER INSERT ON fires FOR EACH STATEMENT INSERT INTO t(i) VALUES (0)"));
+	REQUIRE(!keeps_plan("INSERT INTO fires VALUES ($1)", {one}));
+
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE target(i INTEGER, s VARCHAR)"));
+	auto insert = con.Prepare("INSERT INTO memory.target VALUES ($1, $2)");
+	REQUIRE_NO_FAIL(con.Query("SET ieee_floating_point_ops = false"));
+	REQUIRE_NO_FAIL(other.Query("SET GLOBAL default_null_order = 'nulls_first'"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TEMP TABLE unrelated(i INTEGER)"));
+	REQUIRE_NO_FAIL(other.Query("ATTACH ':memory:' AS attached"));
+	REQUIRE_NO_FAIL(con.Query("USE attached"));
+	REQUIRE(!binds(*insert, {one, one}));
+	REQUIRE_NO_FAIL(con.Query("USE memory"));
+	REQUIRE_NO_FAIL(other.Query("ALTER TABLE target ALTER i TYPE BIGINT"));
+	REQUIRE(binds(*insert, {Value::DOUBLE(1), one}));
+}
+
+class ObservingRebindState : public ClientContextState {
+public:
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                          RebindQueryInfo current_rebind) override {
+		told = current_rebind;
+		if (always_require_rebind) {
+			info.prepared_statement.properties.always_require_rebind = true;
+		}
+		return request;
+	}
+
+public:
+	RebindQueryInfo told = RebindQueryInfo::DO_NOT_REBIND;
+	RebindQueryInfo request = RebindQueryInfo::DO_NOT_REBIND;
+	bool always_require_rebind = false;
+};
+
+TEST_CASE("A prepared INSERT whose values have to be cast binds when a client context state asks for it", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.post_bind_function = CountPostBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER)"));
+	auto state = make_shared_ptr<ObservingRebindState>();
+	con.context->GetContext().GetRegisteredState().Insert("observing_rebind", state);
+	auto insert = con.Prepare("INSERT INTO t VALUES ($1)");
+	auto binds = [&]() {
+		post_binds = 0;
+		REQUIRE_NO_FAIL(insert->Execute(Value::BIGINT(1)));
+		return post_binds != 0;
+	};
+	REQUIRE(!binds());
+	REQUIRE(state->told == RebindQueryInfo::DO_NOT_REBIND);
+	state->request = RebindQueryInfo::ATTEMPT_TO_REBIND;
+	REQUIRE(binds());
+	state->request = RebindQueryInfo::DO_NOT_REBIND;
+	REQUIRE(!binds());
+	state->always_require_rebind = true;
+	REQUIRE_NO_FAIL(insert->Execute(Value::BIGINT(1)));
+	REQUIRE(binds());
+	REQUIRE(state->told == RebindQueryInfo::ATTEMPT_TO_REBIND);
+}
+
+TEST_CASE("A prepared INSERT whose values have to be cast tells tables of two catalogs apart", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS a"));
+	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS b"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE a.t(i INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE b.t(i INTEGER)"));
+	con.context->RunFunctionInTransaction([&]() {
+		auto &first = Catalog::GetEntry<TableCatalogEntry>(*con.context, QualifiedName("a", "main", "t"));
+		auto &second = Catalog::GetEntry<TableCatalogEntry>(*con.context, QualifiedName("b", "main", "t"));
+		second.oid = first.oid;
+	});
+	REQUIRE_NO_FAIL(con.Query("USE a"));
+	auto insert = con.Prepare("INSERT INTO t VALUES ($1)");
+	REQUIRE_NO_FAIL(con.Query("USE b"));
+	REQUIRE_NO_FAIL(insert->Execute(Value::BIGINT(1)));
+	auto result = con.Query("SELECT (SELECT count(*) FROM a.t), (SELECT count(*) FROM b.t)");
+	REQUIRE(CHECK_COLUMN(result, 0, {0}));
+	REQUIRE(CHECK_COLUMN(result, 1, {1}));
+}
+
+static bool InterruptedCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	throw InterruptException();
+}
+
+TEST_CASE("A prepared INSERT does not bind when the cast of a value is interrupted", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.post_bind_function = CountPostBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER)"));
+	auto insert = con.Prepare("INSERT INTO t VALUES ($1)");
+	CastFunctionSet::Get(*db.instance)
+	    .RegisterCastFunction(LogicalType::BIGINT, LogicalType::INTEGER, BoundCastInfo(InterruptedCast));
+	post_binds = 0;
+	auto result = insert->Execute(Value::BIGINT(1));
+	REQUIRE(result->HasError());
+	REQUIRE(result->GetErrorObject().Type() == ExceptionType::INTERRUPT);
+	REQUIRE(post_binds == 0);
 }
 
 TEST_CASE("Test PhysicalExpressionScan chunk sizing with VALUES", "[api]") {

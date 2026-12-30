@@ -176,6 +176,7 @@
 #include "duckdb/main/http/http_retry_budget.hpp"
 #include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/os_util.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/profiler/gathered_metrics.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/setting_info.hpp"
@@ -2455,6 +2456,26 @@ struct EnumStringInfo<ExceptionType> {
 
 template const char *EnumUtil::ToChars<ExceptionType>(ExceptionType value);
 template ExceptionType EnumUtil::FromString<ExceptionType>(const char *value);
+
+namespace {
+template <>
+struct EnumStringInfo<ExecuteAction> {
+	static constexpr const char *NAME = "ExecuteAction";
+	static constexpr uint32_t COUNT = 4;
+	static const StringUtil::EnumStringLiteral *Values() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+		{ static_cast<uint32_t>(ExecuteAction::RUN_PLAN), "RUN_PLAN" },
+		{ static_cast<uint32_t>(ExecuteAction::CAST_AND_RUN_PLAN), "CAST_AND_RUN_PLAN" },
+		{ static_cast<uint32_t>(ExecuteAction::BIND), "BIND" },
+		{ static_cast<uint32_t>(ExecuteAction::BIND_ON_REQUEST), "BIND_ON_REQUEST" }
+	};
+	return values;
+	}
+};
+}
+
+template const char *EnumUtil::ToChars<ExecuteAction>(ExecuteAction value);
+template ExecuteAction EnumUtil::FromString<ExecuteAction>(const char *value);
 
 namespace {
 template <>

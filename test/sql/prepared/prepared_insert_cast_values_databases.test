@@ -1,0 +1,170 @@
+# name: test/sql/prepared/prepared_insert_cast_values_databases.test
+# description: A prepared INSERT whose values have to be cast finds its table by name when databases change
+# group: [prepared]
+
+# default table
+statement ok
+ATTACH ':memory:' AS d (DEFAULT_TABLE a);
+
+statement ok
+CREATE TABLE d.a(i INTEGER);
+
+statement ok
+CREATE TABLE d.b(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO d VALUES ($1);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+ATTACH IF NOT EXISTS ':memory:' AS d (DEFAULT_TABLE b);
+
+statement ok
+EXECUTE p(2::BIGINT);
+
+query II
+SELECT 'a', i FROM d.a UNION ALL SELECT 'b', i FROM d.b ORDER BY ALL;
+----
+a	1
+b	2
+
+statement ok
+DETACH d;
+
+statement ok
+ATTACH ':memory:' AS d;
+
+statement ok
+CREATE TABLE d.other(i INTEGER);
+
+statement ok
+CREATE TABLE d(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO d VALUES ($1);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+ATTACH IF NOT EXISTS ':memory:' AS d (DEFAULT_TABLE other);
+
+statement error
+EXECUTE p(2::BIGINT);
+----
+<REGEX>:.*Ambiguity detected.*
+
+statement ok
+DETACH d;
+
+# another database gets the name
+statement ok con1
+ATTACH ':memory:' AS a;
+
+statement ok con1
+CREATE TABLE a.t(i INTEGER);
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT * FROM a.t;
+----
+
+statement ok con2
+ALTER DATABASE a SET ALIAS TO b;
+
+statement ok con2
+ATTACH ':memory:' AS a;
+
+statement ok con2
+CREATE TABLE a.t(i INTEGER);
+
+statement ok con1
+PREPARE p AS INSERT INTO a.t VALUES ($1);
+
+statement ok con1
+COMMIT;
+
+statement ok con1
+EXECUTE p(1::BIGINT);
+
+query II con1
+SELECT 'a', i FROM a.t UNION ALL SELECT 'b', i FROM b.t;
+----
+a	1
+
+statement ok
+ATTACH ':memory:' AS c;
+
+statement ok
+CREATE TABLE c.t(i INTEGER);
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM c.t;
+----
+0
+
+statement ok
+ALTER DATABASE c SET ALIAS TO renamed;
+
+statement ok
+PREPARE p AS INSERT INTO c.t VALUES ($1);
+
+statement ok
+COMMIT;
+
+statement error
+EXECUTE p(1::BIGINT);
+----
+<REGEX>:.*Catalog Error.*schema "c" does not exist.*
+
+query I
+SELECT count(*) FROM renamed.t;
+----
+0
+
+# database that only the PREPARE read
+statement ok con1
+ATTACH ':memory:' AS x;
+
+statement ok con1
+CREATE TABLE x.other(i INTEGER);
+
+statement ok con1
+CREATE TABLE t(i INTEGER);
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT * FROM x.other;
+----
+
+statement ok con1
+PREPARE p AS INSERT INTO t VALUES ($1);
+
+statement ok con1
+COMMIT;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+EXECUTE p(1::BIGINT);
+
+statement ok con2
+INSERT INTO x.other VALUES (42);
+
+query I con1
+SELECT * FROM x.other;
+----
+42
+
+statement ok con1
+COMMIT;

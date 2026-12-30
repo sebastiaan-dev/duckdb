@@ -7,6 +7,9 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 
@@ -181,6 +184,24 @@ bool PreparedStatementData::BoundTypesFit(ClientContext &context,
 
 bool PreparedStatementData::RunsPlan(ClientContext &context, const identifier_map_t<BoundParameterData> &values) const {
 	return physical_plan && !properties.always_require_rebind && ParametersFit(context, values) &&
+	       CatalogsUnchanged(context, properties);
+}
+
+bool PreparedStatementData::RunsPlanWithCasts(ClientContext &context,
+                                              const identifier_map_t<BoundParameterData> &values) const {
+	if (!physical_plan || properties.always_require_rebind || !plain_insert_table.IsValid() ||
+	    ParametersFit(context, values)) {
+		return false;
+	}
+	auto name = unbound_statement->Cast<InsertStatement>().node->qualified_name;
+	CatalogEntryRetriever retriever(context);
+	auto table = Binder::LookupInsertTarget(retriever, name, OnEntryNotFound::RETURN_NULL);
+	if (!table || table->oid != plain_insert_table.GetIndex()) {
+		return false;
+	}
+	auto &catalog = table->ParentCatalog();
+	auto target = properties.modified_databases.find(catalog.GetName());
+	return target != properties.modified_databases.end() && target->second.identity.catalog_oid == catalog.GetOid() &&
 	       CatalogsUnchanged(context, properties);
 }
 

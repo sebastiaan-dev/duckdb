@@ -1627,6 +1627,26 @@ optional_ptr<CatalogEntry> DuckTableEntry::CreateTrigger(CatalogTransaction tran
 	return triggers->GetEntry(transaction, entry_name);
 }
 
+bool DuckTableEntry::InsertOnlyStoresValues(ClientContext &context) const {
+	for (auto &column : columns.Logical()) {
+		if (column.Category() != TableColumnType::STANDARD) {
+			return false;
+		}
+		if (column.HasDefaultValue() && !ConstantExpression::BindsWithoutSettings(column.DefaultValue())) {
+			return false;
+		}
+	}
+	for (auto &constraint : constraints) {
+		if (constraint->type != ConstraintType::NOT_NULL && constraint->type != ConstraintType::UNIQUE &&
+		    constraint->type != ConstraintType::FOREIGN_KEY) {
+			return false;
+		}
+	}
+	bool has_triggers = false;
+	ScanTriggers(catalog.GetCatalogTransaction(context), [&](CatalogEntry &) { has_triggers = true; });
+	return !has_triggers;
+}
+
 void DuckTableEntry::ScanTriggers(CatalogTransaction transaction,
                                   const std::function<void(CatalogEntry &)> &callback) const {
 	triggers->Scan(transaction, callback);

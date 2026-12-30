@@ -67,6 +67,8 @@ public:
 
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
+	bool InsertOnlyStoresValues(ClientContext &context) const override;
+
 	bool IsDuckTable() const override {
 		return true;
 	}

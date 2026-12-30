@@ -1049,3 +1049,115 @@ TEST_CASE("Preparing an extracted dynamic PIVOT in the C API", "[capi][expanding
 	REQUIRE(statement_type == DUCKDB_STATEMENT_TYPE_MULTI);
 	RequirePivotRows(*result);
 }
+
+static bool CastToSeventySeven(duckdb_function_info info, idx_t count, duckdb_vector input, duckdb_vector output) {
+	auto result = static_cast<int32_t *>(duckdb_vector_get_data(output));
+	for (idx_t i = 0; i < count; i++) {
+		result[i] = 77;
+	}
+	return true;
+}
+
+static bool CastPositive(duckdb_function_info info, idx_t count, duckdb_vector input, duckdb_vector output) {
+	auto source = static_cast<int64_t *>(duckdb_vector_get_data(input));
+	auto result = static_cast<int32_t *>(duckdb_vector_get_data(output));
+	for (idx_t i = 0; i < count; i++) {
+		if (source[i] >= 0) {
+			result[i] = static_cast<int32_t>(source[i]);
+			continue;
+		}
+		if (duckdb_cast_function_get_cast_mode(info) == DUCKDB_CAST_NORMAL) {
+			duckdb_cast_function_set_error(info, "negative");
+			return false;
+		}
+		duckdb_cast_function_set_row_error(info, "negative", i, output);
+	}
+	return true;
+}
+
+static void RegisterCastToInteger(duckdb_connection connection, duckdb_type source, duckdb_cast_function_t function) {
+	auto cast = duckdb_create_cast_function();
+	auto source_type = duckdb_create_logical_type(source);
+	auto target_type = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+	duckdb_cast_function_set_source_type(cast, source_type);
+	duckdb_cast_function_set_target_type(cast, target_type);
+	duckdb_cast_function_set_function(cast, function);
+	REQUIRE(duckdb_register_cast_function(connection, cast) == DuckDBSuccess);
+	duckdb_destroy_logical_type(&source_type);
+	duckdb_destroy_logical_type(&target_type);
+	duckdb_destroy_cast_function(&cast);
+}
+
+static duckdb_state InsertBigint(duckdb_prepared_statement insert, int64_t value) {
+	REQUIRE(duckdb_bind_int64(insert, 1, value) == DuckDBSuccess);
+	return duckdb_execute_prepared(insert, nullptr);
+}
+
+TEST_CASE("A prepared INSERT casts its values with the casts that are registered", "[capi]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE t(i INTEGER, j INTEGER)"));
+	duckdb_prepared_statement value, literal, expression;
+	REQUIRE(duckdb_prepare(tester.connection, "INSERT INTO t(i) VALUES ($1)", &value) == DuckDBSuccess);
+	REQUIRE(duckdb_prepare(tester.connection, "INSERT INTO t VALUES ($1, '5')", &literal) == DuckDBSuccess);
+	REQUIRE(duckdb_prepare(tester.connection, "INSERT INTO t VALUES ($1, '5'::INTEGER)", &expression) == DuckDBSuccess);
+
+	REQUIRE(InsertBigint(value, 1) == DuckDBSuccess);
+	REQUIRE(InsertBigint(literal, 2) == DuckDBSuccess);
+	REQUIRE(InsertBigint(expression, 3) == DuckDBSuccess);
+	RegisterCastToInteger(tester.connection, DUCKDB_TYPE_VARCHAR, CastToSeventySeven);
+	REQUIRE(InsertBigint(literal, 4) == DuckDBSuccess);
+	REQUIRE(InsertBigint(expression, 5) == DuckDBSuccess);
+	RegisterCastToInteger(tester.connection, DUCKDB_TYPE_BIGINT, CastPositive);
+	REQUIRE(InsertBigint(value, 6) == DuckDBSuccess);
+	REQUIRE(InsertBigint(value, -7) == DuckDBError);
+
+	auto result = tester.Query("SELECT string_agg(concat_ws(':', i, j), ' ' ORDER BY i NULLS FIRST) FROM t");
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->Fetch<string>(0, 0) == "1 2:5 3:5 4:77 5:77 6");
+	duckdb_destroy_prepare(&value);
+	duckdb_destroy_prepare(&literal);
+	duckdb_destroy_prepare(&expression);
+}
+
+static void ReturnExtraInfo(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+	auto result = static_cast<int32_t *>(duckdb_vector_get_data(output));
+	for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); i++) {
+		result[i] = *static_cast<int32_t *>(duckdb_scalar_function_get_extra_info(info));
+	}
+}
+
+static void RegisterOverload(duckdb_connection connection, duckdb_type parameter, int32_t &result) {
+	auto function = duckdb_create_scalar_function();
+	auto parameter_type = duckdb_create_logical_type(parameter);
+	auto return_type = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
+	duckdb_scalar_function_set_name(function, "overload");
+	duckdb_scalar_function_add_parameter(function, parameter_type);
+	duckdb_scalar_function_set_return_type(function, return_type);
+	duckdb_scalar_function_set_extra_info(function, &result, nullptr);
+	duckdb_scalar_function_set_function(function, ReturnExtraInfo);
+	REQUIRE(duckdb_register_scalar_function(connection, function) == DuckDBSuccess);
+	duckdb_destroy_logical_type(&parameter_type);
+	duckdb_destroy_logical_type(&return_type);
+	duckdb_destroy_scalar_function(&function);
+}
+
+TEST_CASE("A prepared INSERT whose values have to be cast uses a better overload that is registered later", "[capi]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE t(i INTEGER, j INTEGER)"));
+	int32_t first = 1;
+	int32_t second = 2;
+	RegisterOverload(tester.connection, DUCKDB_TYPE_BIGINT, first);
+	duckdb_prepared_statement insert;
+	REQUIRE(duckdb_prepare(tester.connection, "INSERT INTO t VALUES ($1, overload(5::INTEGER))", &insert) ==
+	        DuckDBSuccess);
+	REQUIRE(InsertBigint(insert, 1) == DuckDBSuccess);
+	RegisterOverload(tester.connection, DUCKDB_TYPE_INTEGER, second);
+	REQUIRE(InsertBigint(insert, 2) == DuckDBSuccess);
+	auto result = tester.Query("SELECT j FROM t ORDER BY i");
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->Fetch<int32_t>(0, 0) == 1);
+	REQUIRE(result->Fetch<int32_t>(0, 1) == 2);
+	duckdb_destroy_prepare(&insert);
+}

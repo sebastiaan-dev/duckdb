@@ -86,3 +86,50 @@ SELECT max(ts) - min(ts) FROM local_times;
 
 statement ok
 COMMIT;
+
+# casts of an INSERT
+statement ok
+CREATE TABLE instants (i INTEGER, ts TIMESTAMPTZ);
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+PREPARE insert_parameters AS INSERT INTO instants VALUES ($1, $2);
+
+statement ok
+PREPARE insert_constant AS INSERT INTO instants VALUES ($1, TIMESTAMP '2026-01-01 00:00:00');
+
+statement ok
+EXECUTE insert_parameters(1::BIGINT, '2026-01-01 00:00:00');
+
+statement ok
+EXECUTE insert_constant(2::BIGINT);
+
+statement ok
+SET TimeZone = 'Europe/Amsterdam';
+
+statement ok
+EXECUTE insert_parameters(3::BIGINT, '2026-01-01 00:00:00');
+
+statement ok
+EXECUTE insert_constant(4::BIGINT);
+
+query II
+SELECT i, epoch(ts)::BIGINT FROM instants ORDER BY i;
+----
+1	1767225600
+2	1767225600
+3	1767222000
+4	1767222000
+
+statement ok
+PREPARE insert_parameters AS INSERT INTO instants VALUES ($1, $2);
+
+statement ok
+EXECUTE insert_parameters(5::BIGINT, '2026-01-01 00:00:00');
+
+query I
+SELECT epoch(ts)::BIGINT FROM instants WHERE i = 5;
+----
+1767222000

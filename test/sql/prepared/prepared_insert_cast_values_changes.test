@@ -1,0 +1,471 @@
+# name: test/sql/prepared/prepared_insert_cast_values_changes.test
+# description: A prepared INSERT whose values have to be cast notices every change that a direct INSERT notices
+# group: [prepared]
+
+# temporary table
+statement ok
+CREATE TABLE t(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+CREATE TEMP TABLE t(i INTEGER);
+
+statement ok
+EXECUTE p(2::BIGINT);
+
+query I
+SELECT i FROM temp.t;
+----
+2
+
+statement ok
+DROP TABLE temp.t;
+
+statement ok
+EXECUTE p(3::BIGINT);
+
+query I
+SELECT i FROM t ORDER BY i;
+----
+1
+3
+
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1);
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TEMP TABLE t(i INTEGER);
+
+statement ok
+EXECUTE p(4::BIGINT);
+
+query I
+SELECT i FROM temp.t;
+----
+4
+
+statement ok
+ROLLBACK;
+
+statement ok
+EXECUTE p(5::BIGINT);
+
+query I
+SELECT i FROM t ORDER BY i;
+----
+1
+3
+5
+
+# column type
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1);
+
+statement ok
+ALTER TABLE t ALTER i TYPE DOUBLE;
+
+statement ok
+EXECUTE p(5.5::DECIMAL(2, 1));
+
+query I
+SELECT max(i) FROM t;
+----
+5.5
+
+# search path
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TABLE other.path_t(i INTEGER);
+
+statement ok
+CREATE TABLE path_t(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO path_t VALUES ($1);
+
+statement ok
+EXECUTE p(1::DOUBLE);
+
+statement ok
+USE other;
+
+statement ok
+EXECUTE p(5::DOUBLE);
+
+statement ok
+EXECUTE p(2);
+
+statement ok
+EXECUTE p(3::DOUBLE);
+
+statement ok
+USE main;
+
+statement ok
+EXECUTE p(4::DOUBLE);
+
+query II
+SELECT 'main', i FROM main.path_t UNION ALL SELECT 'other', i FROM other.path_t ORDER BY ALL;
+----
+main	1
+main	4
+other	2
+other	3
+other	5
+
+statement ok
+CREATE TABLE other.typed_t(i VARCHAR);
+
+statement ok
+CREATE TABLE typed_t(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO typed_t VALUES ($1);
+
+statement ok
+USE other;
+
+statement ok
+EXECUTE p(1);
+
+statement ok
+EXECUTE p(2.5::DOUBLE);
+
+query I
+SELECT i FROM other.typed_t ORDER BY i;
+----
+1
+2.5
+
+statement ok
+USE main;
+
+statement ok
+ATTACH ':memory:' AS first_db;
+
+statement ok
+ATTACH ':memory:' AS second_db;
+
+statement ok
+CREATE TABLE second_db.path_db_t(i INTEGER);
+
+statement ok
+SET search_path = 'first_db.main,second_db.main';
+
+statement ok
+PREPARE p AS INSERT INTO path_db_t VALUES ($1);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+CREATE TABLE first_db.path_db_t(i INTEGER);
+
+statement ok
+EXECUTE p(2::BIGINT);
+
+query II
+SELECT 'first', i FROM first_db.path_db_t UNION ALL SELECT 'second', i FROM second_db.path_db_t ORDER BY ALL;
+----
+first	2
+second	1
+
+statement ok
+RESET search_path;
+
+# ambiguous name
+statement ok
+CREATE SCHEMA ambiguous;
+
+statement ok
+CREATE TABLE ambiguous.t(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO ambiguous.t VALUES ($1);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+ATTACH ':memory:' AS ambiguous;
+
+statement error
+EXECUTE p(2::BIGINT);
+----
+<REGEX>:.*Binder Error.*Ambiguous reference to catalog or schema.*
+
+statement ok
+DETACH ambiguous;
+
+statement ok
+EXECUTE p(3::BIGINT);
+
+statement ok
+PREPARE p AS INSERT INTO ambiguous.t VALUES ($1);
+
+statement ok
+ALTER DATABASE first_db SET ALIAS TO ambiguous;
+
+statement error
+EXECUTE p(4::BIGINT);
+----
+<REGEX>:.*Binder Error.*Ambiguous reference to catalog or schema.*
+
+statement ok
+ALTER DATABASE ambiguous SET ALIAS TO first_db;
+
+query I
+SELECT i FROM ambiguous.t ORDER BY i;
+----
+1
+3
+
+# detached database
+statement ok
+CREATE TABLE second_db.detached_t(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO second_db.detached_t VALUES ($1);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+DETACH second_db;
+
+statement error
+EXECUTE p(2::BIGINT);
+----
+<REGEX>:.*Catalog Error.*schema "second_db" does not exist.*
+
+statement ok
+ATTACH ':memory:' AS second_db;
+
+statement ok
+CREATE TABLE second_db.detached_t(i VARCHAR);
+
+statement ok
+EXECUTE p(2.5::DOUBLE);
+
+query I
+SELECT i FROM second_db.detached_t;
+----
+2.5
+
+# macro and type
+statement ok
+CREATE TABLE names(i INTEGER, s VARCHAR);
+
+statement ok
+CREATE MACRO label() AS 'macro';
+
+statement ok
+PREPARE p AS INSERT INTO names VALUES ($1, label());
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+CREATE TEMP MACRO label() AS 'temporary macro';
+
+statement ok
+EXECUTE p(2::BIGINT);
+
+query II
+SELECT i, s FROM names ORDER BY i;
+----
+1	macro
+2	temporary macro
+
+statement ok
+CREATE TYPE first_db.kind AS ENUM ('old');
+
+statement ok
+PREPARE p AS INSERT INTO names VALUES ($1, 'old'::first_db.kind);
+
+statement ok
+EXECUTE p(3::BIGINT);
+
+statement ok
+DROP TYPE first_db.kind;
+
+statement ok
+CREATE TYPE first_db.kind AS ENUM ('new');
+
+statement error
+EXECUTE p(4::BIGINT);
+----
+<REGEX>:.*Conversion Error.*Could not convert string 'old'.*
+
+# setting of the connection
+statement ok
+CREATE TABLE settings(i INTEGER, v DOUBLE);
+
+statement ok
+SET ieee_floating_point_ops = true;
+
+statement ok
+PREPARE p AS INSERT INTO settings VALUES ($1, 1 / 0);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+SET ieee_floating_point_ops = true;
+
+statement ok
+EXECUTE p(2::BIGINT);
+
+statement ok
+SET ieee_floating_point_ops = false;
+
+statement error
+EXECUTE p(3::BIGINT);
+----
+<REGEX>:.*Division by zero.*
+
+statement ok
+RESET ieee_floating_point_ops;
+
+statement ok
+EXECUTE p(4::BIGINT);
+
+query II
+SELECT i, v FROM settings ORDER BY i;
+----
+1	inf
+2	inf
+4	inf
+
+# setting of the database
+statement ok con1
+PREPARE p AS INSERT INTO settings VALUES ($1, 1 / 0);
+
+statement ok con1
+EXECUTE p(5::BIGINT);
+
+statement ok con2
+SET GLOBAL ieee_floating_point_ops = false;
+
+statement error con1
+EXECUTE p(6::BIGINT);
+----
+<REGEX>:.*Division by zero.*
+
+query II con1
+SELECT i, v FROM settings WHERE i > 4;
+----
+5	inf
+
+statement ok con2
+RESET GLOBAL ieee_floating_point_ops;
+
+# aborted transaction
+statement ok
+CREATE TABLE aborted(i INTEGER);
+
+statement ok
+PREPARE p AS INSERT INTO aborted VALUES ($1);
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement error
+EXECUTE p('abc'::VARCHAR);
+----
+<REGEX>:.*Conversion Error.*Could not convert string 'abc' to INT32.*
+
+statement error
+EXECUTE p(2::BIGINT);
+----
+<REGEX>:.*Current transaction is aborted.*
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM aborted;
+----
+0
+
+# RESET
+statement ok
+CREATE TABLE reset_settings(i INTEGER, v DOUBLE);
+
+statement ok
+SET ieee_floating_point_ops = false;
+
+statement ok
+PREPARE p AS INSERT INTO reset_settings VALUES ($1, 1 / 0);
+
+statement error
+EXECUTE p(1::BIGINT);
+----
+Division by zero
+
+statement ok
+RESET ieee_floating_point_ops;
+
+statement ok
+EXECUTE p(2::BIGINT);
+
+query II
+SELECT * FROM reset_settings ORDER BY i;
+----
+2	inf
+
+# decimal literal that a setting refuses
+statement ok
+CREATE TEMP TABLE decimals(i INTEGER, d DECIMAL(40, 1) DEFAULT 123456789012345678901234567890123456789.5);
+
+statement ok
+PREPARE p AS INSERT INTO decimals VALUES ($1, 123456789012345678901234567890123456789.5);
+
+statement ok
+PREPARE p_default AS INSERT INTO decimals(i) VALUES ($1);
+
+statement ok
+PREPARE p_unused_default AS INSERT INTO decimals VALUES ($1, $2);
+
+statement ok
+EXECUTE p(1::BIGINT);
+
+statement ok
+EXECUTE p_default(2::BIGINT);
+
+statement ok
+EXECUTE p_unused_default(2::BIGINT, 2);
+
+statement ok
+SET max_decimal_width = 38;
+
+statement error
+EXECUTE p(3::BIGINT);
+----
+<REGEX>:.*Decimal literal of 40 digits exceeds the maximum.*
+
+statement error
+EXECUTE p_default(4::BIGINT);
+----
+<REGEX>:.*Decimal literal of 40 digits exceeds the maximum.*
+
+statement error
+EXECUTE p_unused_default(4::BIGINT, 4);
+----
+<REGEX>:.*Decimal literal of 40 digits exceeds the maximum.*
+
+statement ok
+RESET max_decimal_width;

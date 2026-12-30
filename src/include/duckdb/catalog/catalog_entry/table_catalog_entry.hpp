@@ -148,6 +148,10 @@ public:
 	//! Returns true, if the table has a primary key, else false.
 	bool HasPrimaryKey() const;
 
+	//! Whether an INSERT of plain values does nothing but store them
+	virtual bool InsertOnlyStoresValues(ClientContext &context) const {
+		return false;
+	}
 	virtual LogicalType GetExpectedTypeForInsert(const ColumnDefinition &column) const;
 	virtual unique_ptr<Expression> GetDefaultExpressionForColumn(ClientContext &context, const LogicalType &input_type,
 	                                                             const LogicalType &result_type, ColumnBinding binding,

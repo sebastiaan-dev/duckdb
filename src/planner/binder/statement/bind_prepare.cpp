@@ -1,9 +1,50 @@
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 
 namespace duckdb {
+
+static bool GivesValueAsIs(const Expression &expr) {
+	if (BoundCastExpression::IsCast(expr)) {
+		// the literal of a DEFAULT can get a cast to its own type
+		auto &cast = expr.Cast<BoundFunctionExpression>();
+		return BoundCastExpression::SourceType(cast) == BoundCastExpression::TargetType(cast) &&
+		       GivesValueAsIs(BoundCastExpression::Child(cast));
+	}
+	const auto expression_class = expr.GetExpressionClass();
+	return expression_class == ExpressionClass::BOUND_PARAMETER ||
+	       expression_class == ExpressionClass::BOUND_CONSTANT || expression_class == ExpressionClass::BOUND_COLUMN_REF;
+}
+
+static bool PlanOnlyStoresValues(const LogicalOperator &op) {
+	bool result =
+	    op.type == LogicalOperatorType::LOGICAL_INSERT || op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	    op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET || op.type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](const unique_ptr<Expression> *expression) { result = result && GivesValueAsIs(**expression); });
+	for (auto &child : op.children) {
+		result = result && PlanOnlyStoresValues(*child);
+	}
+	return result;
+}
+
+static optional_idx GetPlainInsertTable(ClientContext &context, const SQLStatement &statement,
+                                        const LogicalOperator &plan) {
+	if (statement.type != StatementType::INSERT_STATEMENT || plan.type != LogicalOperatorType::LOGICAL_INSERT) {
+		return optional_idx();
+	}
+	auto &table = plan.Cast<LogicalInsert>().table;
+	const bool is_plain = statement.Cast<InsertStatement>().node->HasPlainValues() &&
+	                      table.InsertOnlyStoresValues(context) && PlanOnlyStoresValues(plan);
+	return is_plain ? table.oid : optional_idx();
+}
 
 BoundStatement Binder::Bind(PrepareStatement &stmt) {
 	Planner prepared_planner(context);
@@ -20,7 +61,12 @@ BoundStatement Binder::BindPrepare(const Identifier &name, Planner &prepared_pla
                                    shared_ptr<PreparedStatementData> prepared_data) {
 	global_binder_state->bound_tables = prepared_planner.binder->global_binder_state->bound_tables;
 
-	auto prepare = make_uniq<LogicalPrepare>(name, std::move(prepared_data), std::move(prepared_planner.plan));
+	auto &plan = prepared_planner.plan;
+	if (plan && !prepared_data->value_map.empty()) {
+		prepared_data->plain_insert_table = GetPlainInsertTable(context, *prepared_data->unbound_statement, *plan);
+	}
+
+	auto prepare = make_uniq<LogicalPrepare>(name, std::move(prepared_data), std::move(plan));
 	// we can always prepare, even if the transaction has been invalidated
 	// this is required because most clients ALWAYS invoke prepared statements
 	auto &properties = GetStatementProperties();

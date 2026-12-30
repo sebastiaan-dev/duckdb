@@ -715,6 +715,13 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 	return merge_into;
 }
 
+optional_ptr<CatalogEntry> Binder::LookupInsertTarget(CatalogEntryRetriever &retriever, QualifiedName &name,
+                                                      OnEntryNotFound if_not_found) {
+	CatalogEntryRetriever name_retriever(retriever.GetContext());
+	name = BindTableName(name_retriever, name);
+	return retriever.GetEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY, name), if_not_found);
+}
+
 BoundStatement Binder::Bind(InsertStatement &stmt) {
 	return Bind(*stmt.node);
 }
@@ -724,9 +731,7 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 	result.names = {"Count"};
 	result.types = {LogicalType::BIGINT};
 
-	node.qualified_name = BindTableName(node.qualified_name);
-	EntryLookupInfo table_lookup(CatalogType::TABLE_ENTRY, node.qualified_name);
-	auto &table_entry = *entry_retriever.GetEntry(table_lookup, OnEntryNotFound::THROW_EXCEPTION);
+	auto &table_entry = *LookupInsertTarget(entry_retriever, node.qualified_name, OnEntryNotFound::THROW_EXCEPTION);
 	if (table_entry.type != CatalogType::TABLE_ENTRY) {
 		throw CatalogException("%s is not an %s", node.qualified_name.Name().GetIdentifierName(),
 		                       TableCatalogEntry::Name);

@@ -16,6 +16,16 @@ string ConstantExpression::ToString() const {
 	return literal.ToString();
 }
 
+bool ConstantExpression::BindsWithoutSettings(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	// the type of a NUMERIC literal depends on a setting
+	const auto kind = expr.Cast<ConstantExpression>().literal.kind;
+	return kind == LiteralKind::NULL_LITERAL || kind == LiteralKind::BOOLEAN || kind == LiteralKind::INTEGER ||
+	       kind == LiteralKind::STRING;
+}
+
 Value ConstantExpression::GetValueForSerialization() const {
 	// the Value form is written for storage versions before v2.0.0, whose engines type a wider literal as DOUBLE
 	return literal.ToValue(Decimal::MAX_WIDTH_INT128);

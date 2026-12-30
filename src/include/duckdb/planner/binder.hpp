@@ -357,6 +357,9 @@ public:
 	//! so that cached prepared statement plans are invalidated when the catalog changes
 	static void RegisterEntryRead(optional_ptr<Binder> binder, ClientContext &context, CatalogEntry &entry);
 	QualifiedName BindTableName(const QualifiedName &name);
+	//! Look up the target of an INSERT, and qualify its name
+	static optional_ptr<CatalogEntry> LookupInsertTarget(CatalogEntryRetriever &retriever, QualifiedName &name,
+	                                                     OnEntryNotFound if_not_found);
 	//! Resolve the (possibly nested) name of a CREATE SCHEMA statement into a canonical [catalog, parents..., schema]
 	void BindCreateSchema(CreateSchemaInfo &info);
 	SchemaCatalogEntry &BindSchema(CreateInfo &info);

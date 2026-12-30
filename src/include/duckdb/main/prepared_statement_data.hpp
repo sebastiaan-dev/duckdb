@@ -57,6 +57,8 @@ public:
 	vector<CatalogSearchEntry> search_path;
 	//! The earlier binding of the statement that kept its plan last
 	shared_ptr<const KeptBinding> kept_binding;
+	//! The oid of the table if this is an INSERT that only stores its values
+	optional_idx plain_insert_table;
 
 public:
 	void CheckParameterCount(idx_t parameter_count);
@@ -72,6 +74,8 @@ public:
 	//! Whether the statement runs its plan for these values under its own search path, without a rebind for a catalog
 	//! change, where a detached catalog counts as changed
 	bool RunsPlan(ClientContext &context, const identifier_map_t<BoundParameterData> &values) const;
+	//! Whether the statement runs its plan for these values once they are cast to the types of its parameters
+	bool RunsPlanWithCasts(ClientContext &context, const identifier_map_t<BoundParameterData> &values) const;
 	//! The binding that kept its plan last, which is this statement's own if it keeps a plan
 	shared_ptr<const KeptBinding> LastKeptBinding() const;
 	//! Whether the binding that kept its plan last has the current search path and nothing it read changed since
@@ -89,14 +93,19 @@ public:
 	DUCKDB_API bool TryGetType(const Identifier &identifier, LogicalType &result);
 };
 
+//! What an EXECUTE does with its prepared statement
+enum class ExecuteAction : uint8_t {
+	RUN_PLAN,          // run its physical plan
+	CAST_AND_RUN_PLAN, // cast the values to the types of its parameters first, and bind it if that fails
+	BIND,              // bind it again
+	BIND_ON_REQUEST    // bind it again with the values, because a client context state asked for that
+};
+
 //! An EXECUTE statement with the prepared statement and the parameter values it is executed with resolved
 struct PreparedExecution {
 	shared_ptr<PreparedStatementData> prepared;
 	identifier_map_t<BoundParameterData> bind_values;
-	//! Whether the prepared statement has to be planned again instead of re-using its physical plan
-	bool rebind = false;
-	//! Whether a client context state asked to plan this execution again, which then binds with its values
-	bool rebind_requested = false;
+	ExecuteAction action = ExecuteAction::RUN_PLAN;
 	idx_t parameter_count = 0;
 };
 

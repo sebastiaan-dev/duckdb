@@ -66,24 +66,24 @@ PreparedExecution Binder::ResolveExecute(ExecuteStatement &stmt) {
 		bind_values[pair.first] = std::move(parameter_data);
 	}
 	prepared->PopulateMissingParameterValues(context, bind_values);
-	RebindQueryInfo rebind = RebindQueryInfo::DO_NOT_REBIND;
+	auto action = ExecuteAction::RUN_PLAN;
 	if (prepared->RequireRebind(context, bind_values)) {
-		rebind = RebindQueryInfo::ATTEMPT_TO_REBIND;
+		const bool casts = prepared->RunsPlanWithCasts(context, bind_values);
+		action = casts ? ExecuteAction::CAST_AND_RUN_PLAN : ExecuteAction::BIND;
 	}
-	bool rebind_requested = false;
+	auto rebind = action == ExecuteAction::BIND ? RebindQueryInfo::ATTEMPT_TO_REBIND : RebindQueryInfo::DO_NOT_REBIND;
 	for (auto &state : context.GetContext().GetRegisteredState().States()) {
 		BindPreparedStatementCallbackInfo info {*prepared, bind_values};
 		auto new_rebind = state->OnRebindPreparedStatement(context, info, rebind);
 		if (new_rebind == RebindQueryInfo::ATTEMPT_TO_REBIND) {
 			rebind = RebindQueryInfo::ATTEMPT_TO_REBIND;
-			rebind_requested = true;
+			action = ExecuteAction::BIND_ON_REQUEST;
 		}
 	}
 	PreparedExecution result;
 	result.prepared = std::move(prepared);
 	result.bind_values = std::move(bind_values);
-	result.rebind = rebind == RebindQueryInfo::ATTEMPT_TO_REBIND;
-	result.rebind_requested = rebind_requested;
+	result.action = action;
 	result.parameter_count = parameter_count;
 	return result;
 }

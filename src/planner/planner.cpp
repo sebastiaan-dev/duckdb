@@ -3,6 +3,7 @@
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -452,11 +453,40 @@ unique_ptr<PreparedStatementReplacement> Planner::PrepareAgain(const Identifier 
 	return result;
 }
 
+//! Casts the values to the types of the parameters, or returns false if the statement has to be bound with them
+static bool TryCastValues(ClientContext &context, PreparedExecution &execution) {
+	auto cast_values = execution.bind_values;
+	try {
+		for (auto &entry : execution.prepared->value_map) {
+			auto &type = entry.second->return_type;
+			auto &value = cast_values.at(entry.first);
+			if (value.GetValue().type() == type) {
+				continue;
+			}
+			// not a try cast, which can store NULL where the INSERT has to fail
+			Vector source(value.GetValue(), count_t(1));
+			Vector target(type, 1);
+			VectorOperations::Cast(context, source, target, 1);
+			value = BoundParameterData(target.GetValue(0), type);
+		}
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (!PreparedStatementReplacement::CanFallBack(execution, error.Type())) {
+			throw;
+		}
+		return false;
+	}
+	execution.bind_values = std::move(cast_values);
+	return true;
+}
+
 void Planner::CreateExecutePlan(ExecuteStatement &statement) {
 	RunPreBindExtensions(context, *binder, statement);
 	auto execution = binder->ResolveExecute(statement);
 	auto &prepared = *execution.prepared;
-	if (!execution.rebind && prepared.physical_plan) {
+	const bool runs_plan = execution.action == ExecuteAction::RUN_PLAN ||
+	                       (execution.action == ExecuteAction::CAST_AND_RUN_PLAN && TryCastValues(context, execution));
+	if (runs_plan && prepared.physical_plan) {
 		prepared.Bind(context, execution.bind_values);
 		names = prepared.names;
 		types = prepared.types;
@@ -467,7 +497,7 @@ void Planner::CreateExecutePlan(ExecuteStatement &statement) {
 	}
 	// after a path change a plan with slots runs where the registered statement would run its plan for these
 	// arguments, and back on the path of the plan the statement kept last with nothing that plan read changed since
-	if (prepared.SearchPathChanged(context) && !execution.rebind_requested &&
+	if (prepared.SearchPathChanged(context) && execution.action != ExecuteAction::BIND_ON_REQUEST &&
 	    prepared.BoundTypesFit(context, execution.bind_values) &&
 	    (prepared.RunsPlan(context, execution.bind_values) || prepared.KeptPlanUnchanged(context))) {
 		// prepare the statement again under the current path and run this execution on it
