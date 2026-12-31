@@ -647,6 +647,9 @@ string Appender::ConstructQuery(TableDescription &description_p, const Identifie
 unique_ptr<SQLStatement> Appender::CreateInsertStatement(TableDescription &description,
                                                          ColumnDataCollection &collection,
                                                          vector<Identifier> expected_names) {
+	if (description.qualified_name.Path().empty()) {
+		throw InvalidInputException("Cannot append to a table without a name");
+	}
 	Identifier table_name("__duckdb_internal_appended_data");
 	auto select_node = make_uniq<SelectNode>();
 	select_node->select_list.push_back(make_uniq<StarExpression>());

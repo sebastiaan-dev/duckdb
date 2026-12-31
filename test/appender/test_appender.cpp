@@ -3,11 +3,17 @@
 #include "test_exception_matcher.hpp"
 #include "duckdb/main/appender.hpp"
 #include "test_helpers.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1234,4 +1240,95 @@ TEST_CASE("Test adding a column after appending rows", "[appender]") {
 	auto result = con.Query("SELECT a, b FROM t ORDER BY b");
 	REQUIRE(CHECK_COLUMN(result, 0, {1, Value()}));
 	REQUIRE(CHECK_COLUMN(result, 1, {"one", "two"}));
+}
+
+static duckdb::unique_ptr<ColumnDataCollection> OneRow() {
+	const duckdb::vector<LogicalType> types {LogicalType::INTEGER, LogicalType::INTEGER};
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), types);
+	chunk.data[0].Append(Value::INTEGER(1));
+	chunk.data[1].Append(Value::INTEGER(2));
+	chunk.SetChildCardinality(1);
+	auto result = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), types);
+	result->Append(chunk);
+	return result;
+}
+
+TEST_CASE("The query text of a table append parses to its statement", "[appender]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto data = OneRow();
+
+	auto verify_text = [&](QualifiedName name, const duckdb::vector<Identifier> &columns, const string &text) {
+		TableDescription description(std::move(name));
+		auto statement = Appender::CreateInsertStatement(description, *data, columns);
+		REQUIRE(statement->query == text);
+		Parser parser(*con.context);
+		parser.ParseQuery(text);
+		REQUIRE(parser.statements.size() == 1);
+
+		// the text reads the appended data by name
+		auto &node = *statement->Cast<InsertStatement>().node;
+		auto &parsed_node = *parser.statements[0]->Cast<InsertStatement>().node;
+		node.select_statement->node->Cast<SelectNode>().from_table.reset();
+		parsed_node.select_statement->node->Cast<SelectNode>().from_table.reset();
+		REQUIRE(parsed_node.Equals(&node));
+	};
+	verify_text(Identifier("tbl"), {}, "INSERT INTO tbl FROM __duckdb_internal_appended_data");
+	verify_text(QualifiedName("", "s", "tbl"), {"i"}, "INSERT INTO s.tbl(i) FROM __duckdb_internal_appended_data");
+	verify_text(QualifiedName("my db", "a.b", "the \"table\""), {"select", "", "B"},
+	            "INSERT INTO \"my db\".\"a.b\".\"the \"\"table\"\"\"(\"select\", \"\", B) "
+	            "FROM __duckdb_internal_appended_data");
+	verify_text(QualifiedName({"db", "outer", "inner"}, "tbl"), {},
+	            "INSERT INTO db.\"outer\".\"inner\".tbl FROM __duckdb_internal_appended_data");
+
+	TableDescription no_name {QualifiedName()};
+	REQUIRE_THROWS_WITH(con.Append(no_name, *data), Catch::Contains("Cannot append to a table without a name"));
+}
+
+TEST_CASE("Table appender does not depend on the parser of the connection", "[appender]") {
+	DuckDB db(nullptr);
+	ParserExtension extension;
+	extension.parser_override = [](ParserExtensionInfo *, const string &query, ParserOptions &) {
+		if (!StringUtil::Contains(query, "INSERT")) {
+			return ParserOverrideResult();
+		}
+		ParserException error("INSERT is not part of this dialect");
+		return ParserOverrideResult(error);
+	};
+	ParserExtension::Register(DBConfig::GetConfig(*db.instance), std::move(extension));
+
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE tbl(i INTEGER, j INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("SET allow_parser_override_extension = 'strict'"));
+	REQUIRE_FAIL(con.Query("INSERT INTO tbl VALUES (1, 2)"));
+
+	Appender appender(con, "tbl");
+	appender.AppendRow(1, 2);
+	appender.AddColumn("j");
+	appender.AppendRow(3);
+	appender.Close();
+	con.Append(*con.TableInfo("tbl"), *OneRow());
+
+	auto result = con.Query("FROM tbl ORDER BY ALL");
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 1, Value()}));
+	REQUIRE(CHECK_COLUMN(result, 1, {2, 2, 3}));
+}
+
+TEST_CASE("The body of a trigger does not read the appended data under its internal name", "[appender]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE tbl(i INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE counts(c BIGINT)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE __duckdb_internal_appended_data AS FROM range(2)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TRIGGER t AFTER INSERT ON tbl FOR EACH STATEMENT "
+	                          "INSERT INTO counts SELECT count(*) FROM __duckdb_internal_appended_data"));
+	Appender appender(con, "tbl");
+	appender.AppendRow(1);
+	appender.AppendRow(2);
+	appender.AppendRow(3);
+	appender.Close();
+
+	auto result = con.Query("FROM counts");
+	REQUIRE(CHECK_COLUMN(result, 0, {2}));
 }
