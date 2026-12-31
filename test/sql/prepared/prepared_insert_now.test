@@ -1,0 +1,414 @@
+# name: test/sql/prepared/prepared_insert_now.test
+# description: A prepared INSERT evaluates calls such as now() at every execution, as a direct INSERT does
+# group: [prepared]
+
+statement ok
+CREATE TEMP TABLE prepared(k INTEGER, tz TIMESTAMPTZ, ts TIMESTAMP, ts_s TIMESTAMP_S, ts_ns TIMESTAMP_NS, s VARCHAR, v VARIANT);
+
+statement ok
+CREATE TEMP TABLE direct AS FROM prepared;
+
+statement ok
+PREPARE p AS INSERT INTO prepared VALUES ($1, now(), CURRENT_TIMESTAMP, transaction_timestamp(), get_current_timestamp(), now(), now()), ($2, now(), now(), now(), now(), now(), now());
+
+# value of the transaction
+loop i 0 3
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE p({i}, {i}::BIGINT);
+
+sleep 2 milliseconds
+
+statement ok
+INSERT INTO direct SELECT {i}, now(), now(), now(), now(), now(), now() FROM range(2);
+
+query I
+SELECT count(*) FROM prepared WHERE k = {i} AND tz = now();
+----
+2
+
+statement ok
+COMMIT;
+
+sleep 2 milliseconds
+
+endloop
+
+query I
+SELECT count(*) FROM (SELECT *, typeof(v) FROM prepared EXCEPT ALL SELECT *, typeof(v) FROM direct);
+----
+0
+
+query II
+SELECT count(*), count(DISTINCT tz) FROM prepared;
+----
+6	3
+
+statement ok
+EXECUTE p(3, 3);
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE p(4, 4);
+
+statement ok
+ROLLBACK;
+
+sleep 2 milliseconds
+
+statement ok
+EXECUTE p(5, 5);
+
+query II
+SELECT k, count(*) FROM prepared WHERE k > 2 AND tz > (SELECT max(tz) FROM direct) GROUP BY k ORDER BY k;
+----
+3	2
+5	2
+
+query I
+SELECT max(tz) FILTER (k = 5) > max(tz) FILTER (k = 3) FROM prepared;
+----
+true
+
+# parameters
+query III
+SELECT statement LIKE '%now()%', parameter_types, result_types FROM duckdb_prepared_statements() WHERE name = 'p';
+----
+true	[UNKNOWN, UNKNOWN]	[BIGINT]
+
+statement error
+EXECUTE p(1);
+----
+Values were not provided for the following parameters: 2
+
+statement error
+EXECUTE p(1, 2, 3);
+----
+identifiers of the excess parameters: 3
+
+statement ok
+CREATE TABLE names(a INTEGER, b INTEGER, ts TIMESTAMP, ts2 TIMESTAMP);
+
+statement ok
+PREPARE numbered AS INSERT INTO names VALUES ($1, $3, now(), now());
+
+statement ok
+EXECUTE numbered("1" := 1::BIGINT, "3" := 2::BIGINT);
+
+statement error
+EXECUTE numbered("1" := 1, "3" := 2, "4" := 3);
+----
+identifiers of the excess parameters: 4
+
+statement error
+EXECUTE numbered("1" := 1, "2" := 2);
+----
+identifiers of the excess parameters: 2
+
+query III
+SELECT a, b, ts = ts2 FROM names;
+----
+1	2	true
+
+statement ok
+CREATE TABLE only_now(ts TIMESTAMP);
+
+statement ok
+PREPARE only_now AS INSERT INTO only_now VALUES (now());
+
+statement ok
+EXECUTE only_now;
+
+sleep 2 milliseconds
+
+statement ok
+EXECUTE only_now;
+
+query II
+SELECT count(*), count(DISTINCT ts) FROM only_now;
+----
+2	2
+
+# variables
+statement ok
+CREATE TABLE named(k INTEGER, ts TIMESTAMP);
+
+statement ok
+SET VARIABLE "now()" = TIMESTAMP '2001-01-01';
+
+statement ok
+PREPARE named AS INSERT INTO named VALUES ($k, now());
+
+statement ok
+EXECUTE named(k := 1);
+
+statement error
+EXECUTE named(k := 1, "now()" := TIMESTAMP '2002-01-01');
+----
+now()
+
+query II
+SELECT k, ts > TIMESTAMP '2020-01-01' FROM named;
+----
+1	true
+
+# errors
+statement ok
+CREATE TABLE integers(i INTEGER);
+
+statement ok
+PREPARE into_integer AS INSERT INTO integers VALUES (now());
+
+statement error
+EXECUTE into_integer;
+----
+<REGEX>:.*Conversion Error.*Unimplemented type for cast \(TIMESTAMP WITH TIME ZONE -> INTEGER\).*
+
+statement error
+EXECUTE p('x'::VARCHAR, 1);
+----
+<REGEX>:.*Conversion Error.*Could not convert string 'x' to INT32.*
+
+statement error
+PREPARE missing AS INSERT INTO names(a, ts) VALUES ($1, not_there());
+----
+<REGEX>:.*Catalog Error.*Scalar Function with name not_there does not exist.*
+
+statement error
+PREPARE missing AS INSERT INTO names(a, ts) VALUES ($1, not_there);
+----
+<REGEX>:.*Binder Error.*not_there.*
+
+statement error
+PREPARE missing AS INSERT INTO names VALUES ($1, not_there());
+----
+table "names" has 4 columns but 2 values were supplied
+
+statement error
+PREPARE missing AS INSERT INTO names VALUES ($1, now() FILTER (true));
+----
+table "names" has 4 columns but 2 values were supplied
+
+statement error
+PREPARE missing AS INSERT INTO not_there VALUES ($1, now());
+----
+<REGEX>:.*Catalog Error.*Table with name not_there does not exist.*
+
+# macros
+statement ok
+CREATE TABLE meaning(k INTEGER, ts TIMESTAMPTZ);
+
+statement ok
+PREPARE meaning AS INSERT INTO meaning VALUES ($1, now());
+
+statement ok
+EXECUTE meaning(1::BIGINT);
+
+statement ok
+CREATE TEMP MACRO now() AS TIMESTAMPTZ '2001-01-01 00:00:00+00';
+
+statement ok
+EXECUTE meaning(2::BIGINT);
+
+statement ok
+CREATE OR REPLACE TEMP MACRO now() AS transaction_timestamp();
+
+statement ok
+EXECUTE meaning(3::BIGINT);
+
+statement ok
+CREATE OR REPLACE TEMP MACRO now() AS (SELECT max(ts)::TIMESTAMP + INTERVAL 2 YEAR FROM meaning);
+
+statement ok
+EXECUTE meaning(4::BIGINT);
+
+statement ok
+DROP MACRO temp.now;
+
+statement ok
+EXECUTE meaning(5::BIGINT);
+
+query II
+SELECT k, date_diff('year', transaction_timestamp()::TIMESTAMP, ts::TIMESTAMP) BETWEEN -1 AND 0 FROM meaning WHERE k <> 2 ORDER BY k;
+----
+1	true
+3	true
+4	false
+5	true
+
+query I
+SELECT epoch(ts)::BIGINT FROM meaning WHERE k = 2;
+----
+978307200
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE MACRO other.now() AS TIMESTAMPTZ '2002-01-01 00:00:00+00';
+
+statement ok
+PREPARE meaning AS INSERT INTO main.meaning VALUES ($1, now());
+
+statement ok
+USE other;
+
+statement ok
+EXECUTE meaning(6);
+
+statement ok
+USE main;
+
+statement ok
+EXECUTE meaning(7);
+
+query II
+SELECT k, ts > (SELECT ts FROM meaning WHERE k = 5) FROM meaning WHERE k > 5 ORDER BY k;
+----
+6	false
+7	true
+
+statement ok
+PREPARE meaning AS WITH MACRO now() AS TIMESTAMPTZ '2003-01-01 00:00:00+00' INSERT INTO meaning VALUES ($1, now());
+
+statement ok
+EXECUTE meaning(8);
+
+query I
+SELECT epoch(ts)::BIGINT FROM meaning WHERE k = 8;
+----
+1041379200
+
+# other functions
+statement ok
+CREATE TABLE calls(k INTEGER, i UBIGINT, s VARCHAR, d VARCHAR);
+
+statement ok
+PREPARE calls AS INSERT INTO main.calls VALUES ($1, txid_current(), current_schema(), current_database());
+
+statement ok
+EXECUTE calls(1);
+
+statement ok
+USE other;
+
+statement ok
+EXECUTE calls(2);
+
+statement ok
+USE main;
+
+query III
+SELECT count(DISTINCT i), string_agg(s, ' ' ORDER BY k), bool_and(d = current_database()) FROM calls;
+----
+2	main other	true
+
+statement ok
+PREPARE shadowed AS INSERT INTO calls(k, s) VALUES ($1, current_schema()), ($2, current_schema());
+
+statement ok
+CREATE TEMP MACRO current_schema() AS random()::VARCHAR;
+
+statement ok
+EXECUTE shadowed(-1, -1);
+
+statement ok
+DROP MACRO temp.current_schema;
+
+query I
+SELECT count(DISTINCT s) FROM calls WHERE k = -1;
+----
+2
+
+statement ok
+CREATE MACRO label() AS 'first';
+
+statement ok
+PREPARE labels AS INSERT INTO calls(k, s, d) VALUES ($1, current_schema(), label());
+
+statement ok
+EXECUTE labels(3);
+
+statement ok
+CREATE TEMP MACRO label() AS 'second';
+
+statement ok
+EXECUTE labels(4);
+
+statement ok
+EXECUTE labels(5::BIGINT);
+
+query II
+SELECT k, d FROM calls WHERE k > 2 ORDER BY k;
+----
+3	first
+4	second
+5	second
+
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE volatile(ts TIMESTAMP, r DOUBLE, i BIGINT, id UBIGINT);
+
+statement ok
+PREPARE volatile AS INSERT INTO volatile VALUES (now(), random(), $1, current_transaction_id()), (now(), random(), $1, current_transaction_id());
+
+statement ok
+EXECUTE volatile(1);
+
+statement ok
+EXECUTE volatile(1);
+
+statement ok
+PREPARE volatile AS INSERT INTO volatile(ts, i) VALUES (now(), nextval('seq')), (now(), nextval('seq'));
+
+statement ok
+EXECUTE volatile;
+
+statement ok
+EXECUTE volatile;
+
+query III
+SELECT count(DISTINCT r), count(DISTINCT id), max(i) FROM volatile;
+----
+4	2	4
+
+# other expressions
+statement ok
+CREATE TABLE parts(k INTEGER PRIMARY KEY, ts TIMESTAMP, d TIMESTAMP DEFAULT now());
+
+statement ok
+PREPARE parts AS INSERT INTO parts(k, ts) VALUES ($1, now()::TIMESTAMP - INTERVAL 1 DAY) RETURNING k, ts < now(), d = now();
+
+query III
+EXECUTE parts(1);
+----
+1	true	true
+
+statement ok
+PREPARE parts AS INSERT INTO parts VALUES ($1, now(), now()) RETURNING k, ts = now(), d = now();
+
+query III
+EXECUTE parts(2);
+----
+2	true	true
+
+statement ok
+PREPARE parts AS INSERT INTO parts VALUES ($1, now(), DEFAULT) ON CONFLICT DO UPDATE SET ts = TIMESTAMP '2000-01-01';
+
+statement ok
+EXECUTE parts(2);
+
+statement ok
+EXECUTE parts(3);
+
+query II
+SELECT k, ts FROM parts WHERE ts < now()::TIMESTAMP - INTERVAL 1 YEAR;
+----
+2	2000-01-01 00:00:00

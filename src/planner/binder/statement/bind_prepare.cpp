@@ -1,5 +1,6 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/algorithm.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
@@ -35,20 +36,36 @@ static bool PlanOnlyStoresValues(const LogicalOperator &op) {
 	return result;
 }
 
-static optional_idx GetPlainInsertTable(ClientContext &context, const SQLStatement &statement,
+static bool HasPlainValues(const InsertQueryNode &node, const vector<EvaluatedParameter> &evaluated_parameters) {
+	vector<const_reference<ParsedExpression>> computed_values;
+	if (!node.GetComputedValues(computed_values)) {
+		return false;
+	}
+	return std::all_of(computed_values.begin(), computed_values.end(), [&](const ParsedExpression &value) {
+		return std::any_of(evaluated_parameters.begin(), evaluated_parameters.end(),
+		                   [&](const EvaluatedParameter &parameter) { return parameter.call->Equals(value); });
+	});
+}
+
+static optional_idx GetPlainInsertTable(ClientContext &context, const PreparedStatementData &prepared,
                                         const LogicalOperator &plan) {
+	auto &statement = *prepared.unbound_statement;
 	if (statement.type != StatementType::INSERT_STATEMENT || plan.type != LogicalOperatorType::LOGICAL_INSERT) {
 		return optional_idx();
 	}
 	auto &table = plan.Cast<LogicalInsert>().table;
-	const bool is_plain = statement.Cast<InsertStatement>().node->HasPlainValues() &&
+	auto &node = *statement.Cast<InsertStatement>().node;
+	const bool is_plain = HasPlainValues(node, prepared.evaluated_parameters) &&
 	                      table.InsertOnlyStoresValues(context) && PlanOnlyStoresValues(plan);
 	return is_plain ? table.oid : optional_idx();
 }
 
 BoundStatement Binder::Bind(PrepareStatement &stmt) {
 	Planner prepared_planner(context);
+	vector<EvaluatedParameter> evaluated_parameters;
+	prepared_planner.evaluated_parameters = evaluated_parameters;
 	auto prepared_data = prepared_planner.PrepareSQLStatement(std::move(stmt.statement));
+	prepared_data->evaluated_parameters = std::move(evaluated_parameters);
 
 	if (prepared_planner.properties.always_require_rebind) {
 		// we always need to rebind - don't keep the plan around
@@ -63,7 +80,11 @@ BoundStatement Binder::BindPrepare(const Identifier &name, Planner &prepared_pla
 
 	auto &plan = prepared_planner.plan;
 	if (plan && !prepared_data->value_map.empty()) {
-		prepared_data->plain_insert_table = GetPlainInsertTable(context, *prepared_data->unbound_statement, *plan);
+		prepared_data->plain_insert_table = GetPlainInsertTable(context, *prepared_data, *plan);
+	}
+	if (!prepared_data->evaluated_parameters.empty() && !prepared_data->plain_insert_table.IsValid()) {
+		prepared_data->properties.always_require_rebind = true;
+		plan.reset();
 	}
 
 	auto prepare = make_uniq<LogicalPrepare>(name, std::move(prepared_data), std::move(plan));

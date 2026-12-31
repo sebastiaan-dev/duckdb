@@ -1,0 +1,247 @@
+# name: test/sql/prepared/prepared_insert_now_changes.test
+# description: A prepared INSERT with now() notices every change that a direct INSERT notices, for values of every type
+# group: [prepared]
+
+foreach type INTEGER BIGINT
+
+# temporary table
+statement ok
+CREATE OR REPLACE TABLE t(i INTEGER, ts TIMESTAMP);
+
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1, now());
+
+statement ok
+EXECUTE p(1::{type});
+
+statement ok
+CREATE TEMP TABLE t(i INTEGER, ts TIMESTAMP);
+
+statement ok
+EXECUTE p(2::{type});
+
+query I
+SELECT i FROM temp.t;
+----
+2
+
+statement ok
+DROP TABLE temp.t;
+
+statement ok
+EXECUTE p(3::{type});
+
+query I
+SELECT i FROM t ORDER BY i;
+----
+1
+3
+
+# column type
+statement ok
+ALTER TABLE t ALTER ts TYPE VARCHAR;
+
+statement ok
+EXECUTE p(4::{type});
+
+query I
+SELECT ts::TIMESTAMP > (SELECT ts::TIMESTAMP FROM t WHERE i = 3) FROM t WHERE i = 4;
+----
+true
+
+# trigger and default
+statement ok
+CREATE OR REPLACE TEMP TABLE log(i INTEGER, ts TIMESTAMP);
+
+statement ok
+CREATE TEMP TABLE t(i INTEGER, ts TIMESTAMP);
+
+statement ok
+PREPARE p AS INSERT INTO t(i, ts) VALUES ($1, now());
+
+statement ok
+EXECUTE p(1::{type});
+
+statement ok
+CREATE TRIGGER log AFTER INSERT ON t REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT INSERT INTO log FROM new_rows;
+
+statement ok
+EXECUTE p(2::{type});
+
+query II
+SELECT i, ts = (SELECT ts FROM t WHERE i = 2) FROM log;
+----
+2	true
+
+statement ok
+DROP TRIGGER log ON t;
+
+statement ok
+ALTER TABLE t ADD COLUMN d TIMESTAMP DEFAULT now();
+
+statement ok
+EXECUTE p(3::{type});
+
+query I
+SELECT ts = d FROM t WHERE i = 3;
+----
+true
+
+statement ok
+DROP TABLE temp.t;
+
+# search path
+statement ok
+CREATE OR REPLACE TABLE t(i INTEGER, ts TIMESTAMP);
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TABLE other.t(i INTEGER, ts VARCHAR);
+
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1, now());
+
+statement ok
+USE other;
+
+statement ok
+EXECUTE p(1::{type});
+
+statement ok
+EXECUTE p(2::{type});
+
+statement ok
+USE main;
+
+statement ok
+EXECUTE p(3::{type});
+
+query III
+SELECT 'main', i, ts::TIMESTAMP > now()::TIMESTAMP - INTERVAL 1 DAY FROM main.t UNION ALL SELECT 'other', i, ts::TIMESTAMP > now()::TIMESTAMP - INTERVAL 1 DAY FROM other.t ORDER BY ALL;
+----
+main	3	true
+other	1	true
+other	2	true
+
+statement ok
+DROP SCHEMA other CASCADE;
+
+# default table
+statement ok
+ATTACH ':memory:' AS d (DEFAULT_TABLE a);
+
+statement ok
+CREATE TABLE d.a(i INTEGER, ts TIMESTAMP);
+
+statement ok
+CREATE TABLE d.b(i INTEGER, ts TIMESTAMP);
+
+statement ok
+PREPARE p AS INSERT INTO d VALUES ($1, now());
+
+statement ok
+EXECUTE p(1::{type});
+
+statement ok
+ATTACH IF NOT EXISTS ':memory:' AS d (DEFAULT_TABLE b);
+
+statement ok
+EXECUTE p(2::{type});
+
+query II
+SELECT 'a', i FROM d.a UNION ALL SELECT 'b', i FROM d.b ORDER BY ALL;
+----
+a	1
+b	2
+
+statement ok
+DETACH d;
+
+statement error
+EXECUTE p(3::{type});
+----
+<REGEX>:.*Catalog Error.*Table with name d does not exist.*
+
+# aborted transaction
+statement ok
+PREPARE p AS INSERT INTO t VALUES ($1, now());
+
+statement ok
+DELETE FROM t;
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE p(1::{type});
+
+statement error
+EXECUTE p('abc'::VARCHAR);
+----
+<REGEX>:.*Conversion Error.*Could not convert string 'abc' to INT32.*
+
+statement error
+EXECUTE p(2::{type});
+----
+<REGEX>:.*Current transaction is aborted.*
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+endloop
+
+# call that is not found any more
+statement ok con1
+ATTACH ':memory:' AS a;
+
+statement ok con1
+CREATE TABLE a.used(i INTEGER);
+
+statement ok con1
+CREATE OR REPLACE TABLE t(i INTEGER, ts TIMESTAMP);
+
+statement ok con1
+CREATE SCHEMA other;
+
+statement ok con1
+CREATE MACRO other.stamp() AS now();
+
+statement ok con1
+USE other;
+
+statement ok con1
+PREPARE stamp AS INSERT INTO main.t VALUES ($1, stamp());
+
+statement ok con1
+EXECUTE stamp(1);
+
+statement ok con1
+USE main;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT * FROM a.used;
+----
+
+statement ok con2
+ALTER DATABASE a SET ALIAS TO b;
+
+statement ok con2
+ATTACH ':memory:' AS a;
+
+statement error con1
+EXECUTE stamp(1);
+----
+Database name "a" was already used by a different database in this transaction
+
+statement ok con1
+ROLLBACK;

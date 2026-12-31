@@ -50,6 +50,8 @@ public:
 		return is_operator;
 	}
 	bool RequiresOrderedExecution() const;
+	//! Whether the expression is a call without arguments, or a cast of one, that has one value per query
+	static bool HasOneValuePerQuery(const Expression &expr);
 
 	bool IsVolatile() const override;
 	bool IsConsistent() const override;

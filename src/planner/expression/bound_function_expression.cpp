@@ -58,6 +58,18 @@ bool BoundFunctionExpression::IsVolatile() const {
 	       Expression::IsVolatile();
 }
 
+bool BoundFunctionExpression::HasOneValuePerQuery(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &call = expr.Cast<BoundFunctionExpression>();
+	const auto stability = call.Function().GetStability();
+	if (BoundCastExpression::IsCast(call)) {
+		return stability != FunctionStability::VOLATILE && HasOneValuePerQuery(BoundCastExpression::Child(call));
+	}
+	return call.GetChildren().empty() && stability == FunctionStability::CONSISTENT_WITHIN_QUERY;
+}
+
 bool BoundFunctionExpression::IsConsistent() const {
 	auto lambda_expr = GetLambdaExpression(*this);
 	return function.GetStability() != FunctionStability::VOLATILE && (!lambda_expr || lambda_expr->IsConsistent()) &&

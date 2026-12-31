@@ -79,6 +79,19 @@ unique_ptr<BoundParameterExpression> BoundParameterMap::BindParameterExpression(
 	return bound_expr;
 }
 
+unique_ptr<BoundParameterExpression> BoundParameterMap::AddEvaluatedParameter(const Identifier &identifier,
+                                                                              const ParsedExpression &call,
+                                                                              const LogicalType &type) {
+	auto data = make_shared_ptr<BoundParameterData>(Value(type), type);
+	CreateNewParameter(identifier.GetIdentifierName(), data);
+	evaluated_parameters->push_back({identifier, call.Copy()});
+
+	auto result = make_uniq<BoundParameterExpression>(identifier);
+	result->ParameterDataMutable() = std::move(data);
+	result->SetReturnType(type);
+	return result;
+}
+
 void BoundParameterMap::CreateNewParameter(const string &id, const shared_ptr<BoundParameterData> &param_data) {
 	D_ASSERT(!parameters.count(Identifier(id)));
 	parameters.emplace(std::make_pair(id, param_data));

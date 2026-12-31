@@ -133,3 +133,47 @@ query I
 SELECT epoch(ts)::BIGINT FROM instants WHERE i = 5;
 ----
 1767222000
+
+# calls in an INSERT
+statement ok
+CREATE TABLE calls (zone VARCHAR, ts TIMESTAMP, d DATE, s VARCHAR, cd DATE, ct TIMETZ, lt TIME, lts TIMESTAMP);
+
+statement ok
+PREPARE insert_calls AS INSERT INTO calls VALUES ($1, now(), now(), now(), CURRENT_DATE, CURRENT_TIME, LOCALTIME, LOCALTIMESTAMP);
+
+foreach zone America/New_York Asia/Tokyo UTC
+
+statement ok
+SET TimeZone = '{zone}';
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE insert_calls('{zone}');
+
+query I
+SELECT count(*) FROM calls WHERE zone = '{zone}' AND ts = now()::TIMESTAMP AND d = now()::DATE AND s = now()::VARCHAR AND ts = now() AT TIME ZONE '{zone}' AND cd = CURRENT_DATE AND ct = CURRENT_TIME AND lt = LOCALTIME AND lts = LOCALTIMESTAMP;
+----
+1
+
+statement ok
+COMMIT;
+
+endloop
+
+statement ok
+SET disable_timestamptz_casts = true;
+
+statement error
+PREPARE disabled_cast AS INSERT INTO calls(zone, ts) VALUES ($1, now());
+----
+without an explicit time zone has been disabled
+
+statement ok
+PREPARE disabled_cast AS INSERT INTO calls(zone, ts) VALUES ($1, LOCALTIMESTAMP);
+
+statement error
+EXECUTE insert_calls('disabled');
+----
+without an explicit time zone has been disabled

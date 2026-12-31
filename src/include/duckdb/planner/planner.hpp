@@ -39,6 +39,8 @@ public:
 	identifier_map_t<BoundParameterData> parameter_data;
 	//! Types that parameters without data are bound with
 	identifier_map_t<LogicalType> parameter_types;
+	//! Gets the parameters that every EXECUTE evaluates, set by a PREPARE
+	optional_ptr<vector<EvaluatedParameter>> evaluated_parameters;
 
 	shared_ptr<Binder> binder;
 	ClientContext &context;

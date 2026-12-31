@@ -53,6 +53,8 @@ public:
 
 	//! The map of parameter index to the actual value entry
 	bound_parameter_map_t value_map;
+	//! The parameters in value_map whose values every EXECUTE evaluates
+	vector<EvaluatedParameter> evaluated_parameters;
 	//! The search path the statement was bound with
 	vector<CatalogSearchEntry> search_path;
 	//! The earlier binding of the statement that kept its plan last
@@ -61,6 +63,8 @@ public:
 	optional_idx plain_insert_table;
 
 public:
+	//! Whether the user gives the parameter its value
+	bool IsGiven(const Identifier &parameter) const;
 	void CheckParameterCount(idx_t parameter_count);
 	//! Whether or not the prepared statement data requires the query to rebound for the given parameters
 	bool RequireRebind(ClientContext &context, optional_ptr<identifier_map_t<BoundParameterData>> values);
@@ -96,7 +100,7 @@ public:
 //! What an EXECUTE does with its prepared statement
 enum class ExecuteAction : uint8_t {
 	RUN_PLAN,          // run its physical plan
-	CAST_AND_RUN_PLAN, // cast the values to the types of its parameters first, and bind it if that fails
+	CAST_AND_RUN_PLAN, // evaluate its calls and cast all values to its parameters first, and bind it if that fails
 	BIND,              // bind it again
 	BIND_ON_REQUEST    // bind it again with the values, because a client context state asked for that
 };

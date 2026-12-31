@@ -171,6 +171,10 @@ TEST_CASE("V2: prepared_statement_reuses_plan reports reuse honestly", "[capi_v2
 	REQUIRE_FALSE(PsReusesPlan(fx.conn, "SELECT x FROM t WHERE x = $1"));
 	// Unanchored parameters: the types are unknown until values arrive.
 	REQUIRE_FALSE(PsReusesPlan(fx.conn, "SELECT $1 + $2"));
+	ExecSQL(fx.conn, "CREATE TABLE times (x BIGINT, ts TIMESTAMP)");
+	REQUIRE(PsReusesPlan(fx.conn, "INSERT INTO times VALUES ($1, now())"));
+	REQUIRE_FALSE(PsReusesPlan(fx.conn, "INSERT INTO times VALUES ($1, now()) RETURNING x"));
+	REQUIRE_FALSE(PsReusesPlan(fx.conn, "SELECT $1::INTEGER, now()"));
 }
 
 TEST_CASE("V2: require_cacheable accepts a reused plan", "[capi_v2][prepared_statement]") {

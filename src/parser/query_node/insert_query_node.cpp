@@ -200,7 +200,7 @@ optional_ptr<ExpressionListRef> InsertQueryNode::GetValuesList() const {
 	return &node.from_table->Cast<ExpressionListRef>();
 }
 
-bool InsertQueryNode::HasPlainValues() const {
+bool InsertQueryNode::GetComputedValues(vector<const_reference<ParsedExpression>> &result) const {
 	auto values_list = GetValuesList();
 	if (!values_list || !cte_map.Empty()) {
 		return false;
@@ -210,7 +210,7 @@ bool InsertQueryNode::HasPlainValues() const {
 			const auto expression_class = value->GetExpressionClass();
 			if (expression_class != ExpressionClass::PARAMETER && expression_class != ExpressionClass::DEFAULT &&
 			    !ConstantExpression::BindsWithoutSettings(*value)) {
-				return false;
+				result.push_back(*value);
 			}
 		}
 	}

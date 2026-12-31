@@ -16,7 +16,9 @@
 #include "duckdb/main/settings/sql.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_parameter_expression.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -276,6 +278,7 @@ void Planner::CreatePlan(SQLStatement &statement) {
 	auto parameter_count = statement.named_param_map.size();
 
 	BoundParameterMap bound_parameters(parameter_data, parameter_types);
+	bound_parameters.evaluated_parameters = evaluated_parameters;
 
 	// first bind the tables and columns to the catalog
 	bool parameters_resolved = true;
@@ -386,7 +389,7 @@ PreparedStatementReplacement::~PreparedStatementReplacement() {
 }
 
 bool PreparedStatementReplacement::CanFallBack(const PreparedExecution &execution, ExceptionType type) {
-	if (execution.bind_values.empty()) {
+	if (execution.bind_values.empty() && execution.prepared->evaluated_parameters.empty()) {
 		// without arguments the statement prepared again is the statement this execution binds
 		return false;
 	}
@@ -401,6 +404,7 @@ static bool KeepsPlan(const StatementProperties &properties, const LogicalOperat
 
 unique_ptr<PreparedStatementReplacement> Planner::PrepareAgain(const Identifier &name, PreparedExecution &execution) {
 	auto &old = *execution.prepared;
+	D_ASSERT(old.evaluated_parameters.empty());
 	auto result = make_uniq<PreparedStatementReplacement>();
 	result->name = name;
 	result->planner = make_uniq<Planner>(context);
@@ -453,10 +457,39 @@ unique_ptr<PreparedStatementReplacement> Planner::PrepareAgain(const Identifier 
 	return result;
 }
 
-//! Casts the values to the types of the parameters, or returns false if the statement has to be bound with them
+//! Binds the call of an evaluated parameter, or returns null if the statement has to be bound instead
+static unique_ptr<Expression> BindCall(ClientContext &context, const ParsedExpression &call) {
+	auto binder = Binder::CreateBinder(context);
+	ConstantBinder constant_binder(*binder, context, "EXECUTE statement");
+	try {
+		auto result = constant_binder.Bind(call);
+		return BoundFunctionExpression::HasOneValuePerQuery(*result) ? std::move(result) : nullptr;
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		// after any other error a second bind can succeed
+		if (error.Type() != ExceptionType::CATALOG && error.Type() != ExceptionType::BINDER) {
+			throw;
+		}
+		return nullptr;
+	}
+}
+
+//! Evaluates the calls and casts all values to the types of the parameters, or returns false if the statement has to be
+//! bound with the values of the user
 static bool TryCastValues(ClientContext &context, PreparedExecution &execution) {
 	auto cast_values = execution.bind_values;
+	vector<pair<Identifier, unique_ptr<Expression>>> calls;
+	for (auto &parameter : execution.prepared->evaluated_parameters) {
+		auto call = BindCall(context, *parameter.call);
+		if (!call) {
+			return false;
+		}
+		calls.emplace_back(parameter.identifier, std::move(call));
+	}
 	try {
+		for (auto &call : calls) {
+			cast_values[call.first] = BoundParameterData(ExpressionExecutor::EvaluateScalar(context, *call.second));
+		}
 		for (auto &entry : execution.prepared->value_map) {
 			auto &type = entry.second->return_type;
 			auto &value = cast_values.at(entry.first);

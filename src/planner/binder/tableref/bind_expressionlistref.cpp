@@ -103,7 +103,7 @@ BoundStatement Binder::Bind(ExpressionListRef &expr) {
 					bound_expr = BoundCastExpression::AddCastToType(context, std::move(bound_expr), binder.target_type);
 				}
 			} else {
-				bound_expr = binder.Bind(*value_expr);
+				bound_expr = binder.BindValue(*value_expr);
 			}
 			list.push_back(std::move(bound_expr));
 		}

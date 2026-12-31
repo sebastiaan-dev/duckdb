@@ -1,12 +1,14 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -19,6 +21,11 @@ PreparedStatementData::PreparedStatementData(StatementType type) : statement_typ
 }
 
 PreparedStatementData::~PreparedStatementData() {
+}
+
+bool PreparedStatementData::IsGiven(const Identifier &parameter) const {
+	return std::none_of(evaluated_parameters.begin(), evaluated_parameters.end(),
+	                    [&](const EvaluatedParameter &evaluated) { return evaluated.identifier == parameter; });
 }
 
 void PreparedStatementData::CheckParameterCount(idx_t parameter_count) {
@@ -90,14 +97,6 @@ static const BoundParameterData &GetParameterValue(ClientContext &context,
 	throw BinderException("Could not find parameter with identifier %s", identifier);
 }
 
-static identifier_map_t<idx_t> GetExpectedParameters(const bound_parameter_map_t &value_map) {
-	identifier_map_t<idx_t> result;
-	for (auto &entry : value_map) {
-		result[entry.first] = result.size();
-	}
-	return result;
-}
-
 static bool HasNamedParameters(const PreparedStatementData &data) {
 	return data.unbound_statement && !data.unbound_statement->named_param_map.empty();
 }
@@ -108,7 +107,11 @@ static const identifier_map_t<idx_t> &GetExpectedParameters(const PreparedStatem
 	if (HasNamedParameters(data)) {
 		return data.unbound_statement->named_param_map;
 	}
-	storage = GetExpectedParameters(data.value_map);
+	for (auto &entry : data.value_map) {
+		if (data.IsGiven(entry.first)) {
+			storage.emplace(entry.first, storage.size());
+		}
+	}
 	return storage;
 }
 
@@ -145,6 +148,9 @@ static bool ValuesFit(const PreparedStatementData &prepared, ClientContext &cont
                       const identifier_map_t<BoundParameterData> &values, bool bound_types) {
 	if (!prepared.properties.bound_all_parameters) {
 		// parameters that are not yet bound always require a rebind
+		return false;
+	}
+	if (!prepared.evaluated_parameters.empty()) {
 		return false;
 	}
 	if (bound_types && prepared.unbound_statement) {
@@ -274,7 +280,9 @@ bool PreparedStatementData::RequireRebind(ClientContext &context,
 void PreparedStatementData::Bind(ClientContext &context, const identifier_map_t<BoundParameterData> &values) {
 	// set parameters
 	D_ASSERT(!unbound_statement || unbound_statement->named_param_map.size() == properties.parameter_count);
-	if (unbound_statement || !value_map.empty()) {
+	if (!evaluated_parameters.empty()) {
+		D_ASSERT(values.size() >= value_map.size());
+	} else if (unbound_statement || !value_map.empty()) {
 		identifier_map_t<idx_t> expected_storage;
 		const auto &expected_parameters = GetExpectedParameters(*this, expected_storage);
 		const bool allow_user_variables = HasNamedParameters(*this);
@@ -290,7 +298,7 @@ void PreparedStatementData::Bind(ClientContext &context, const identifier_map_t<
 	for (auto &it : value_map) {
 		const string &identifier = it.first.GetIdentifierName();
 		const bool can_read_user_variable =
-		    allow_user_variables && PreparedStatement::AllowsUserVariableFallback(it.first);
+		    allow_user_variables && IsGiven(it.first) && PreparedStatement::AllowsUserVariableFallback(it.first);
 		auto &parameter_value = GetParameterValue(context, values, it.first, can_read_user_variable, variable_storage);
 		D_ASSERT(it.second);
 		const auto &value = parameter_value.GetValue();

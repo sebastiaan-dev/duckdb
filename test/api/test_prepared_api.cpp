@@ -1,6 +1,7 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/sql_statement.hpp"
@@ -13,14 +14,18 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/logical_operator_deep_copy.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 
@@ -1542,6 +1547,275 @@ TEST_CASE("A prepared INSERT does not bind when the cast of a value is interrupt
 	REQUIRE(result->HasError());
 	REQUIRE(result->GetErrorObject().Type() == ExceptionType::INTERRUPT);
 	REQUIRE(post_binds == 0);
+}
+
+static idx_t next_call_number = 0;
+static void NextCallNumber(DataChunk &input, ExpressionState &state, Vector &result) {
+	result.Reference(Value::UBIGINT(++next_call_number), count_t(input.size()));
+}
+
+static bool NextCallNumberCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	auto writer = FlatVector::Writer<double>(result, count);
+	for (idx_t i = 0; i < count; i++) {
+		writer.WriteValue(static_cast<double>(++next_call_number));
+	}
+	return true;
+}
+
+static void FailingCall(DataChunk &input, ExpressionState &state, Vector &result) {
+	throw InvalidInputException("this call fails");
+}
+
+static void InterruptedCall(DataChunk &input, ExpressionState &state, Vector &result) {
+	throw InterruptException();
+}
+
+static void RegisterCall(Connection &con, const string &name, scalar_function_t function, FunctionStability stability,
+                         vector<LogicalType> arguments = {}) {
+	ScalarFunction call(Identifier(name), std::move(arguments), LogicalType::UBIGINT, function);
+	call.SetStability(stability);
+	call.SetFallible();
+	con.context->RunFunctionInTransaction([&]() {
+		CreateScalarFunctionInfo info(call);
+		Catalog::GetSystemCatalog(*con.context).CreateFunction(*con.context, info);
+	});
+}
+
+TEST_CASE("A prepared INSERT keeps its plan when its calls have one value per query", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.post_bind_function = CountPostBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	RegisterCall(con, "per_query", NextCallNumber, FunctionStability::CONSISTENT_WITHIN_QUERY);
+	RegisterCall(con, "per_row", NextCallNumber, FunctionStability::VOLATILE);
+	RegisterCall(con, "always", NextCallNumber, FunctionStability::CONSISTENT);
+	RegisterCall(con, "per_query_of", ScalarFunction::NopFunction, FunctionStability::CONSISTENT_WITHIN_QUERY,
+	             {LogicalType::UBIGINT});
+	RegisterCall(con, "fails", FailingCall, FunctionStability::CONSISTENT_WITHIN_QUERY);
+	RegisterCall(con, "interrupted", InterruptedCall, FunctionStability::CONSISTENT_WITHIN_QUERY);
+
+	auto binds = [&](PreparedStatement &prepared, vector<Value> values) {
+		post_binds = 0;
+		REQUIRE_NO_FAIL(prepared.Execute(values));
+		return post_binds != 0;
+	};
+	auto keeps_plan = [&](const string &insert, vector<Value> values) {
+		auto prepared = con.Prepare(insert);
+		REQUIRE(!prepared->HasError());
+		const bool requires_rebind = prepared->GetStatementProperties().always_require_rebind;
+		const bool first_binds = binds(*prepared, values);
+		REQUIRE(first_binds == requires_rebind);
+		return !binds(*prepared, values);
+	};
+	const auto one = Value::BIGINT(1);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER, ts TIMESTAMP, tz TIMESTAMPTZ, n VARCHAR)"));
+	REQUIRE(keeps_plan("INSERT INTO t(i, ts, tz) VALUES ($1, now(), CURRENT_TIMESTAMP)", {one}));
+	REQUIRE(keeps_plan("INSERT INTO t(i, ts, tz) VALUES ($1, now(), CURRENT_TIMESTAMP)", {1}));
+	REQUIRE(keeps_plan("INSERT INTO t(ts) VALUES (main.transaction_timestamp())", {}));
+	REQUIRE(keeps_plan("INSERT INTO t(i, ts) VALUES ($1, now()::DATE)", {one}));
+	REQUIRE(keeps_plan("INSERT INTO t(n, i) VALUES (current_schema(), $1), ('literal', 7), (per_query(), 8)", {one}));
+	// other functions
+	REQUIRE(!keeps_plan("INSERT INTO t(i, ts, n) VALUES (1, now(), per_row())", {}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, ts, n) VALUES (1, now(), always())", {}));
+	REQUIRE_NO_FAIL(con.Query("CREATE MACRO per_row_macro() AS per_query_of(per_row())"));
+	REQUIRE(!keeps_plan("INSERT INTO t(n) VALUES (per_row_macro()), (per_row_macro())", {}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, ts) VALUES ($1, now() + INTERVAL 1 DAY)", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, ts) SELECT $1::INTEGER, now()", {one}));
+	BoundCastInfo cast(NextCallNumberCast);
+	cast.SetStability(FunctionStability::VOLATILE);
+	CastFunctionSet::Get(*db.instance).RegisterCastFunction(LogicalType::UBIGINT, LogicalType::DOUBLE, std::move(cast));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE casts(d DOUBLE)"));
+	REQUIRE(!keeps_plan("INSERT INTO casts VALUES (per_query()), (per_query())", {}));
+	auto casts = con.Query("SELECT count(*) = count(DISTINCT d) FROM casts");
+	REQUIRE(CHECK_COLUMN(casts, 0, {true}));
+	// other parts of the statement
+	REQUIRE(!keeps_plan("INSERT INTO t(i, ts) VALUES ($1, now()) RETURNING i", {one}));
+	REQUIRE(!keeps_plan("INSERT INTO t(i, ts) VALUES ($1, now()) LIMIT 1", {one}));
+	REQUIRE(!keeps_plan("WITH unused AS (SELECT 42) INSERT INTO t(i, ts) VALUES ($1, now())", {one}));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE more(i INTEGER, ts TIMESTAMP DEFAULT now())"));
+	REQUIRE(!keeps_plan("INSERT INTO more VALUES ($1, now())", {one}));
+
+	REQUIRE_NO_FAIL(con.Query("CREATE SCHEMA other"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE other.t(i INTEGER, ts TIMESTAMP)"));
+	auto insert = con.Prepare("INSERT INTO t(i, ts) VALUES ($1, now())");
+	REQUIRE_NO_FAIL(con.Query("USE other"));
+	REQUIRE(binds(*insert, {1}));
+	REQUIRE_NO_FAIL(con.Query("USE main"));
+	REQUIRE(!binds(*insert, {1}));
+
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE numbers(i INTEGER, a UBIGINT, b UBIGINT)"));
+	auto numbers =
+	    con.Prepare("INSERT INTO numbers VALUES ($1, per_query(), per_query()), (0, per_query(), per_query())");
+	next_call_number = 0;
+	REQUIRE(!binds(*numbers, {one}));
+	REQUIRE(!binds(*numbers, {one}));
+	auto result = con.Query("SELECT a, b FROM numbers");
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 1, 2, 2}));
+	REQUIRE(CHECK_COLUMN(result, 1, {1, 1, 2, 2}));
+
+	auto prepared = con.Prepare("INSERT INTO t(i, ts, n, tz) VALUES ($1, now(), $3, now())");
+	REQUIRE(prepared->GetParameterCount() == 2);
+	REQUIRE(prepared->GetNamedParameterMap().size() == 2);
+	REQUIRE(prepared->GetStatementProperties().parameter_count == 2);
+	auto types = prepared->GetExpectedParameterTypes();
+	REQUIRE(types.size() == 2);
+	REQUIRE(types.at("1") == LogicalType::INTEGER);
+	REQUIRE(types.at("3") == LogicalType::VARCHAR);
+	identifier_map_t<BoundParameterData> named_values;
+	named_values[Identifier("1")] = BoundParameterData(one);
+	named_values[Identifier("3")] = BoundParameterData(Value("x"));
+	REQUIRE_NO_FAIL(prepared->Execute(named_values));
+	for (auto &name : {"2", "4", "5"}) {
+		auto values = named_values;
+		values[Identifier(name)] = BoundParameterData(one);
+		REQUIRE_FAIL(prepared->Execute(values));
+	}
+
+	auto same_name = con.Prepare("INSERT INTO t(ts, i, tz) VALUES (now(), $\"now()\", now())");
+	REQUIRE(same_name->GetParameterCount() == 1);
+	named_values.clear();
+	named_values[Identifier("now()")] = BoundParameterData(Value::BIGINT(77));
+	post_binds = 0;
+	REQUIRE_NO_FAIL(same_name->Execute(named_values));
+	REQUIRE(post_binds == 0);
+	result = con.Query("SELECT count(*) FROM t WHERE i = 77 AND tz > TIMESTAMPTZ '2020-01-01 00:00:00+00'");
+	REQUIRE(CHECK_COLUMN(result, 0, {1}));
+
+	auto fails = con.Prepare("INSERT INTO numbers(i, a) VALUES ($1, fails())");
+	vector<Value> arguments {one};
+	auto failed = fails->Execute(arguments);
+	REQUIRE(failed->HasError());
+	REQUIRE(failed->GetError() == con.Query("INSERT INTO numbers(i, a) VALUES (1, fails())")->GetError());
+	auto into_number = con.Prepare("INSERT INTO numbers(i) VALUES (now())");
+	REQUIRE(into_number->Execute()->GetError() == con.Query("INSERT INTO numbers(i) VALUES (now())")->GetError());
+	auto interrupted = con.Prepare("INSERT INTO numbers(a) VALUES (interrupted())");
+	post_binds = 0;
+	auto interrupted_result = interrupted->Execute();
+	REQUIRE(interrupted_result->HasError());
+	REQUIRE(interrupted_result->GetErrorObject().Type() == ExceptionType::INTERRUPT);
+	REQUIRE(post_binds == 0);
+}
+
+static void RequireRebindBeforeBind(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type == StatementType::INSERT_STATEMENT) {
+		input.binder.SetAlwaysRequireRebind();
+	}
+}
+
+static void RequireRebindAfterBind(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (statement.plan && statement.plan->type == LogicalOperatorType::LOGICAL_INSERT) {
+		input.binder.SetAlwaysRequireRebind();
+	}
+}
+
+TEST_CASE("A prepared INSERT with now() binds at every execution when an extension asks for it", "[api]") {
+	PlannerExtension before_bind;
+	before_bind.pre_bind_function = RequireRebindBeforeBind;
+	PlannerExtension after_bind;
+	after_bind.post_bind_function = RequireRebindAfterBind;
+	for (auto &extension : {before_bind, after_bind}) {
+		DBConfig config;
+		PlannerExtension::Register(config, extension);
+		PlannerExtension count_binds;
+		count_binds.post_bind_function = CountPostBind;
+		PlannerExtension::Register(config, count_binds);
+		DuckDB db(nullptr, &config);
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER, ts TIMESTAMP)"));
+		auto insert = con.Prepare("INSERT INTO t VALUES ($1, now())");
+		REQUIRE(insert->GetStatementProperties().always_require_rebind);
+		for (auto &value : {Value::INTEGER(1), Value::BIGINT(1)}) {
+			post_binds = 0;
+			REQUIRE_NO_FAIL(insert->Execute(value));
+			REQUIRE(post_binds > 0);
+		}
+	}
+}
+
+static void ReplaceNow(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::INSERT_STATEMENT) {
+		return;
+	}
+	for (auto &row : statement.Cast<InsertStatement>().node->GetValuesList()->values) {
+		for (auto &value : row) {
+			if (value->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				value = ConstantExpression::String("2001-01-01 00:00:00");
+			}
+		}
+	}
+}
+
+TEST_CASE("An extension can replace now() in a prepared INSERT before it is bound", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.pre_bind_function = ReplaceNow;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER, ts TIMESTAMP)"));
+	auto insert = con.Prepare("INSERT INTO t VALUES ($1, now())");
+	REQUIRE_NO_FAIL(insert->Execute(1));
+	REQUIRE_NO_FAIL(insert->Execute(Value::BIGINT(2)));
+	auto result = con.Query("SELECT year(ts) FROM t");
+	REQUIRE(CHECK_COLUMN(result, 0, {2001, 2001}));
+}
+
+static void CopyPreparedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (plan->type == LogicalOperatorType::LOGICAL_PREPARE && !plan->children.empty()) {
+		auto &prepare = plan->Cast<LogicalPrepare>();
+		LogicalOperatorDeepCopy copy(input.optimizer.binder, prepare.prepared->value_map);
+		plan->children[0] = copy.DeepCopy(plan->children[0]);
+		optimized_prepares++;
+	}
+}
+
+TEST_CASE("A prepared INSERT with now() gives its value to a copied plan", "[api]") {
+	DBConfig config;
+	OptimizerExtension extension;
+	extension.optimize_function = CopyPreparedPlan;
+	OptimizerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER, ts TIMESTAMPTZ)"));
+	optimized_prepares = 0;
+	auto insert = con.Prepare("INSERT INTO t VALUES ($1, now())");
+	REQUIRE(optimized_prepares == 1);
+	con.BeginTransaction();
+	REQUIRE_NO_FAIL(insert->Execute(1));
+	auto result = con.Query("SELECT i, ts = now() FROM t");
+	REQUIRE(CHECK_COLUMN(result, 0, {1}));
+	REQUIRE(CHECK_COLUMN(result, 1, {true}));
+	con.Commit();
+}
+
+static bool replaces_value_functions = false;
+static GetSQLValueFunctionReturnType ReplaceValueFunction(PlannerExtensionInput &input, const string &name,
+                                                          unique_ptr<ParsedExpression> &result) {
+	if (replaces_value_functions && StringUtil::CIEquals(name, "current_timestamp")) {
+		result = ConstantExpression::String("2001-01-01 00:00:00");
+	}
+	return GetSQLValueFunctionReturnType::CONTINUE_BINDING;
+}
+
+TEST_CASE("A prepared INSERT asks extensions for CURRENT_TIMESTAMP at every execution", "[api]") {
+	DBConfig config;
+	PlannerExtension extension;
+	extension.get_sql_value_function = ReplaceValueFunction;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(i INTEGER, ts TIMESTAMP)"));
+	auto insert = con.Prepare("INSERT INTO t VALUES ($1, CURRENT_TIMESTAMP)");
+	replaces_value_functions = false;
+	REQUIRE_NO_FAIL(insert->Execute(1));
+	replaces_value_functions = true;
+	REQUIRE_NO_FAIL(insert->Execute(2));
+	replaces_value_functions = false;
+	REQUIRE_NO_FAIL(insert->Execute(3));
+	auto result = con.Query("SELECT year(ts) = 2001 FROM t ORDER BY i");
+	REQUIRE(CHECK_COLUMN(result, 0, {false, true, false}));
 }
 
 TEST_CASE("Test PhysicalExpressionScan chunk sizing with VALUES", "[api]") {

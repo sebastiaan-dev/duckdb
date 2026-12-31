@@ -1120,6 +1120,31 @@ TEST_CASE("A prepared INSERT casts its values with the casts that are registered
 	duckdb_destroy_prepare(&expression);
 }
 
+TEST_CASE("The C API does not show the parameters that stand for calls in a prepared INSERT", "[capi]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE t(i INTEGER, ts TIMESTAMP, s VARCHAR)"));
+	duckdb_prepared_statement insert;
+	REQUIRE(duckdb_prepare(tester.connection, "INSERT INTO t VALUES (?, now(), ?)", &insert) == DuckDBSuccess);
+	REQUIRE(duckdb_nparams(insert) == 2);
+	REQUIRE(duckdb_param_type(insert, 1) == DUCKDB_TYPE_INTEGER);
+	REQUIRE(duckdb_param_type(insert, 2) == DUCKDB_TYPE_VARCHAR);
+	REQUIRE(duckdb_param_type(insert, 3) == DUCKDB_TYPE_INVALID);
+	REQUIRE(duckdb_parameter_name(insert, 3) == nullptr);
+	idx_t index;
+	REQUIRE(duckdb_bind_parameter_index(insert, &index, "3") == DuckDBError);
+	REQUIRE(duckdb_bind_int64(insert, 1, 42) == DuckDBSuccess);
+	REQUIRE(duckdb_bind_varchar(insert, 2, "x") == DuckDBSuccess);
+	REQUIRE(duckdb_bind_int64(insert, 3, 42) == DuckDBError);
+	REQUIRE(duckdb_execute_prepared(insert, nullptr) == DuckDBSuccess);
+	auto result = tester.Query("SELECT i, s, ts > TIMESTAMP '2020-01-01' FROM t");
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->Fetch<int32_t>(0, 0) == 42);
+	REQUIRE(result->Fetch<string>(1, 0) == "x");
+	REQUIRE(result->Fetch<bool>(2, 0));
+	duckdb_destroy_prepare(&insert);
+}
+
 static void ReturnExtraInfo(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
 	auto result = static_cast<int32_t *>(duckdb_vector_get_data(output));
 	for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); i++) {

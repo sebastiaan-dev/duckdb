@@ -67,8 +67,8 @@ public:
 	//! If the INSERT statement is inserted DIRECTLY from a values list (i.e. INSERT INTO tbl VALUES (...)) this returns
 	//! the expression list Otherwise, this returns NULL
 	optional_ptr<ExpressionListRef> GetValuesList() const;
-	//! Whether the rows are a VALUES list of only parameters, literals and DEFAULT
-	bool HasPlainValues() const;
+	//! Adds the values that are not parameters, literals or DEFAULT. Returns false if the rows are not a VALUES list
+	bool GetComputedValues(vector<const_reference<ParsedExpression>> &result) const;
 };
 
 } // namespace duckdb

@@ -16,9 +16,16 @@
 namespace duckdb {
 
 class ParameterExpression;
+class ParsedExpression;
 class BoundParameterExpression;
 
 using bound_parameter_map_t = identifier_map_t<shared_ptr<BoundParameterData>>;
+
+//! A parameter that gets the value of a call in the statement, e.g. now(), at every EXECUTE
+struct EvaluatedParameter {
+	Identifier identifier;
+	unique_ptr<ParsedExpression> call;
+};
 
 struct BoundParameterMap {
 public:
@@ -38,6 +45,12 @@ public:
 
 	unique_ptr<BoundParameterExpression> BindParameterExpression(const ParameterExpression &expr);
 
+	//! Adds a parameter that gets the value of a call
+	unique_ptr<BoundParameterExpression> AddEvaluatedParameter(const Identifier &identifier,
+	                                                           const ParsedExpression &call, const LogicalType &type);
+
+	//! Gets the evaluated parameters, if the statement can have them
+	optional_ptr<vector<EvaluatedParameter>> evaluated_parameters;
 	//! Flag to indicate that we need to rebind this prepared statement before execution
 	bool rebind = false;
 

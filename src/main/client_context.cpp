@@ -604,7 +604,7 @@ static PreparedStatementInfo GetPreparedStatementInfo(PreparedStatementData &dat
 	}
 	for (auto &entry : data.value_map) {
 		LogicalType parameter_type;
-		if (data.TryGetType(entry.first, parameter_type)) {
+		if (data.IsGiven(entry.first) && data.TryGetType(entry.first, parameter_type)) {
 			info.parameter_types.emplace(entry.first, std::move(parameter_type));
 		}
 	}
