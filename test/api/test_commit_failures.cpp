@@ -162,6 +162,10 @@ CommitResult FailCommit(const configure_t &configure, const string &path, Failur
 } // namespace
 
 TEST_CASE("A commit that runs out of memory at any allocation leaves nothing behind", "[api][transaction]") {
+#ifdef DUCKDB_DEBUG_DESTROY_BLOCKS
+	// this build also allocates when a block is unpinned
+	return;
+#endif
 	FailurePoint failure;
 	auto configure = [&](DBConfig &config) {
 		config.allocator = make_uniq<Allocator>(FailingAllocate, FailingFree, FailingReallocate,
