@@ -911,6 +911,10 @@ unique_lock<mutex> StorageManager::GetCommitLock() {
 	return unique_lock<mutex>(commit_lock);
 }
 
+unique_lock<mutex> StorageManager::GetCommitCopyLock() {
+	return unique_lock<mutex>(commit_copy_lock);
+}
+
 string StorageManager::GetWALPath(const string &suffix) {
 	return Path::AddSuffixToPath(path, suffix);
 }

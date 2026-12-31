@@ -466,10 +466,13 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 		// the appended rows stay invisible until the commit below
 		// note: if we are checkpointing, we have already made certain decisions (e.g. the CheckpointType)
 		t_lock.unlock();
+		error = transaction.PrepareLocalStorage(context);
 		// grab the commit lock and hold it until the entire commit is finished
 		held_commit_lock = db.GetStorageManager().GetCommitLock();
-		// a commit that failed while we waited for the commit lock may have invalidated the database
-		error = db.InvalidationError("commit");
+		if (!error.HasError()) {
+			// a commit that failed while we waited for the commit lock may have invalidated the database
+			error = db.InvalidationError("commit");
+		}
 
 		if (!error.HasError()) {
 			error = transaction.AppendLocalStorage(context, db, commit_state);

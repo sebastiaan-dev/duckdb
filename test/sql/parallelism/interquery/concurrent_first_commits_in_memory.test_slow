@@ -1,0 +1,96 @@
+# name: test/sql/parallelism/interquery/concurrent_first_commits_in_memory.test_slow
+# description: A commit finds an in-memory table empty again, because the commit before it failed
+# group: [interquery]
+
+statement ok
+CREATE TABLE t (threadid INTEGER, i INTEGER, s VARCHAR, PRIMARY KEY (threadid, i))
+
+statement ok
+CREATE TABLE committed (threadid INTEGER, x INTEGER)
+
+statement ok
+SET GLOBAL debug_force_commit_failure = true
+
+concurrentloop threadid 0 16
+
+loop x 0 500
+
+statement error
+INSERT INTO t SELECT {threadid}, i, 'a string that is not inlined' FROM range(5) r(i)
+----
+Forced commit failure
+
+endloop
+
+endloop
+
+statement ok
+SET GLOBAL debug_force_commit_failure = false
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+statement ok
+INSERT INTO t SELECT threadid, i, NULL FROM range(16) threads(threadid), range(5) r(i)
+
+loop x 0 20
+
+statement ok
+CREATE TABLE t{x} (threadid INTEGER, i INTEGER, s VARCHAR, PRIMARY KEY (threadid, i))
+
+endloop
+
+concurrentloop threadid 0 17
+
+loop i 0 2000
+
+onlyif threadid=16
+statement ok
+SET GLOBAL debug_force_commit_failure = true
+
+onlyif threadid=16
+statement ok
+SET GLOBAL debug_force_commit_failure = false
+
+endloop
+
+loop x 0 20
+
+onlyif threadid<16
+statement ok
+BEGIN
+
+onlyif threadid<16
+statement ok
+INSERT INTO t{x} SELECT {threadid}, i, 'a string that is not inlined' FROM range(5) r(i)
+
+onlyif threadid<16
+statement ok
+INSERT INTO committed VALUES ({threadid}, {x})
+
+onlyif threadid<16
+statement maybe
+COMMIT
+----
+Forced commit failure
+
+endloop
+
+endloop
+
+statement ok
+SET GLOBAL debug_force_commit_failure = false
+
+loop x 0 20
+
+query II
+SELECT count(*) - 5 * (SELECT count(*) FROM committed WHERE x = {x}), count(*) FILTER (WHERE threadid NOT IN (SELECT threadid FROM committed WHERE x = {x})) FROM t{x}
+----
+0	0
+
+statement ok
+INSERT INTO t{x} SELECT threadid, i, NULL FROM range(16) threads(threadid), range(5) r(i) WHERE threadid NOT IN (SELECT threadid FROM committed WHERE x = {x})
+
+endloop

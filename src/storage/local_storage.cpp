@@ -11,8 +11,10 @@
 #include "duckdb/main/settings/debug.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/partial_block_manager.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/storage/table/append_state.hpp"
 #include "duckdb/storage/table/column_data.hpp"
@@ -23,6 +25,30 @@
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 
 namespace duckdb {
+
+//! The maximum memory of the rows that a commit copies before it waits for the commit lock
+static constexpr idx_t COMMIT_ROWS_MAX_SIZE = 512ULL * 1024ULL;
+//! The overhead of a column in these rows
+static constexpr idx_t COMMIT_ROWS_COLUMN_SIZE = 256;
+
+//! The rows that a commit appends, copied out of the row groups of a LocalTableStorage
+struct LocalCommitRows {
+	LocalCommitRows(Allocator &allocator, const vector<LogicalType> &types, idx_t row_count, idx_t size_p)
+	    : size(size_p), strings(allocator) {
+		chunk.Initialize(allocator, types, row_count);
+	}
+
+	void Append(const DataChunk &source);
+
+	//! An upper bound of the memory of the rows
+	const idx_t size;
+	//! The strings of all columns
+	ArenaAllocator strings;
+	DataChunk chunk;
+
+private:
+	void AppendStrings(const Vector &source, idx_t count, Vector &result);
+};
 
 LocalTableStorage::LocalTableStorage(Context &context, DataTable &table)
     : table_ref(table), allocator(Allocator::Get(table.db)), deleted_rows(0), optimistic_writer(table),
@@ -111,6 +137,7 @@ void LocalTableStorage::InitializeScan(Context &scan_context, CollectionScanStat
 }
 
 idx_t LocalTableStorage::EstimatedSize() const {
+	D_ASSERT(!commit_rows);
 	// count the appended rows
 	auto &collection = *row_groups->collection;
 	idx_t data_size = 0;
@@ -178,6 +205,157 @@ bool LocalTableStorage::IsBulkAppend() const {
 	return collection.GetTotalRows() >= collection.GetRowGroupSize();
 }
 
+bool LocalTableStorage::MovesRowGroups(idx_t next_row_id) const {
+	if (commit_rows) {
+		return false;
+	}
+	// bulk append (at least one full row group, no deletes): move over the storage directly.
+	// Appends to an empty table are also merged directly if the table cannot be written to
+	// disk (temporary / in-memory / read-only, e.g. WAL replay of a read-only attach) -
+	// there are no optimistically written blocks to manage, and merging avoids re-appending
+	// row by row.
+	return IsBulkAppend() || (next_row_id == 0 && deleted_rows == 0 && !WritesToDisk());
+}
+
+idx_t LocalTableStorage::GetCommitCount() const {
+	if (commit_rows) {
+		return commit_rows->chunk.size();
+	}
+	const auto total_rows = row_groups->collection->GetTotalRows();
+	return total_rows > deleted_rows ? total_rows - deleted_rows : 0;
+}
+
+idx_t LocalTableStorage::PrepareCommit(idx_t max_size) {
+	// release the transaction-local append indexes before the rows go into the global indexes
+	GetAppendIndexes().Clear();
+
+	auto &collection = *row_groups->collection;
+	const auto row_count = collection.GetTotalRows();
+	if (is_dropped || deleted_rows != 0 || row_count == 0 || row_count > STANDARD_VECTOR_SIZE) {
+		return 0;
+	}
+	if (MovesRowGroups(table_ref.get().GetNextRowId())) {
+		return 0;
+	}
+	auto append_key = append_lock.TryGetExclusiveLock();
+	auto flush_key = flush_lock.TryGetExclusiveLock();
+	D_ASSERT(append_key && flush_key);
+	if (!append_key || !flush_key) {
+		return 0;
+	}
+	unique_ptr<LocalCommitRows> rows;
+	try {
+		rows = CopyRows(max_size);
+	} catch (std::exception &ex) {
+		const auto type = ErrorData(ex).Type();
+		if (Exception::InvalidatesDatabase(type) || type == ExceptionType::INTERNAL) {
+			throw;
+		}
+		// the copy is optional
+	}
+	if (!rows) {
+		return 0;
+	}
+	Rollback();
+	collection.RevertAppendInternal(collection.GetRowGroups()->GetBaseRowId());
+	commit_rows = std::move(rows);
+	return commit_rows->size;
+}
+
+void LocalCommitRows::Append(const DataChunk &source) {
+	for (idx_t i = 0; i < source.ColumnCount(); i++) {
+		auto &column = source.data[i];
+		if (column.GetType().InternalType() == PhysicalType::VARCHAR) {
+			AppendStrings(column, source.size(), chunk.data[i]);
+		} else {
+			chunk.data[i].Append(column, source.size());
+		}
+	}
+	D_ASSERT(strings.SizeInBytes() <= size);
+}
+
+void LocalCommitRows::AppendStrings(const Vector &source, idx_t count, Vector &result) {
+	auto values = source.Values<string_t>();
+	idx_t length = 0;
+	for (auto entry : values) {
+		if (entry.IsValid() && !entry.GetValue().IsInlined()) {
+			length += entry.GetValue().GetSize();
+		}
+	}
+	auto target = char_ptr_cast(strings.Allocate(length));
+	auto writer = FlatVector::Writer<string_t>(result, count, result.size());
+	for (auto entry : values) {
+		if (!entry.IsValid()) {
+			writer.WriteNull();
+			continue;
+		}
+		auto value = entry.GetValue();
+		if (!value.IsInlined()) {
+			memcpy(target, value.GetData(), value.GetSize());
+			value.SetPointer(target);
+			target += value.GetSize();
+		}
+		writer.WriteStringRef(value);
+	}
+}
+
+static optional_idx GetMaxTotalStringLength(const BaseStatistics &stats, idx_t row_count) {
+	if (stats.GetStatsType() != StatisticsType::STRING_STATS) {
+		return optional_idx();
+	}
+	const auto total_length = StringStats::TotalStringLength(stats);
+	if (total_length.IsValid() || !StringStats::HasMaxStringLength(stats)) {
+		return total_length;
+	}
+	return StringStats::MaxStringLength(stats) * row_count;
+}
+
+unique_ptr<LocalCommitRows> LocalTableStorage::CopyRows(idx_t max_size) const {
+	D_ASSERT(deleted_rows == 0);
+	auto &collection = *row_groups->collection;
+	auto &types = collection.GetTypes();
+	const auto row_count = collection.GetTotalRows();
+	// reading the rows would pin their blocks
+	idx_t size = 0;
+	for (idx_t i = 0; i < types.size(); i++) {
+		const auto type = types[i].InternalType();
+		size += COMMIT_ROWS_COLUMN_SIZE + GetTypeIdSize(type) * row_count + ValidityMask::ValidityMaskSize(row_count);
+		if (TypeIsConstantSize(type)) {
+			continue;
+		}
+		const auto string_length = GetMaxTotalStringLength(*collection.CopyStats(StorageIndex(i)), row_count);
+		if (!string_length.IsValid()) {
+			return nullptr;
+		}
+		size += string_length.GetIndex();
+	}
+	if (size > max_size) {
+		return nullptr;
+	}
+	auto result = make_uniq<LocalCommitRows>(allocator, types, row_count, size);
+	auto copy_lock = table_ref.get().db.GetStorageManager().GetCommitCopyLock();
+	collection.ScanRange(collection.GetRowGroups()->GetBaseRowId(), row_count,
+	                     [&](DataChunk &chunk) { result->Append(chunk); });
+	if (result->chunk.size() != row_count) {
+		throw InternalException("The commit found %llu of %llu transaction-local rows", result->chunk.size(),
+		                        row_count);
+	}
+	return result;
+}
+
+template <class FUNC>
+void LocalTableStorage::ScanCommitRows(DuckTransaction &transaction, FUNC &&function) {
+	if (commit_rows) {
+		function(commit_rows->chunk);
+		return;
+	}
+	for (auto &chunk : row_groups->collection->Chunks(transaction)) {
+		if (!function(chunk)) {
+			return;
+		}
+	}
+}
+
 ErrorData LocalTableStorage::AppendToIndexes(DuckTransaction &transaction, RowGroupCollection &source,
                                              TableIndexList &index_list, const vector<LogicalType> &table_types,
                                              row_t &start_row) {
@@ -221,11 +399,11 @@ ErrorData LocalTableStorage::AppendToTable(DuckTransaction &transaction, TableAp
 	const auto index_end = append_state.current_row;
 	try {
 		table.InitializeAppend(transaction, append_state);
-		auto &collection = *row_groups->collection;
-		for (auto &table_chunk : collection.Chunks(transaction)) {
+		ScanCommitRows(transaction, [&](DataChunk &table_chunk) {
 			// Append to the base table.
 			table.Append(table_chunk, append_state);
-		}
+			return true;
+		});
 		table.FinalizeAppend(transaction, append_state);
 	} catch (std::exception &ex) {
 		// remove the rows and index entries that the failed append added
@@ -252,6 +430,15 @@ ErrorData LocalTableStorage::AppendToIndexes(DuckTransaction &transaction, Table
 	}
 	auto data_table_info = table.GetDataTableInfo();
 	auto &index_list = data_table_info->GetIndexes();
+	if (commit_rows) {
+		auto checkpoint_id = transaction.GetTransactionManager().GetActiveCheckpoint();
+		auto error = index_list.Append(GetDeleteIndexes(), commit_rows->chunk, append_state.current_row,
+		                               index_append_mode, checkpoint_id);
+		if (!error.HasError()) {
+			append_state.current_row += UnsafeNumericCast<row_t>(commit_rows->chunk.size());
+		}
+		return error;
+	}
 	auto &collection = *row_groups->collection;
 	auto error = AppendToIndexes(transaction, collection, index_list, table.GetTypes(), append_state.current_row);
 	if (error.HasError()) {
@@ -270,25 +457,25 @@ ErrorData LocalTableStorage::RevertAppendToIndexes(DuckTransaction &transaction,
 		return ErrorData();
 	}
 	auto &index_list = table.GetDataTableInfo()->GetIndexes();
-	auto &collection = *row_groups->collection;
 	ErrorData error;
 	row_t current_row = row_start;
 	// Remove the data from the indexes, if any.
-	for (auto &chunk : collection.Chunks(transaction)) {
+	ScanCommitRows(transaction, [&](DataChunk &chunk) {
 		if (current_row >= row_end) {
 			// Finished deleting all rows from the index.
-			break;
+			return false;
 		}
 		// Remove the chunk.
 		try {
 			index_list.RevertAppend(chunk, current_row);
 		} catch (std::exception &ex) { // LCOV_EXCL_START
 			error = ErrorData(ex);
-			break;
+			return false;
 		} // LCOV_EXCL_STOP
 
 		current_row += UnsafeNumericCast<row_t>(chunk.size());
-	}
+		return true;
+	});
 
 #ifdef DEBUG
 	// Verify that our index memory is stable.
@@ -543,10 +730,12 @@ void LocalStorage::InitializeParallelScan(DataTable &table, ParallelCollectionSc
 }
 
 RowGroupCollection &LocalTableStorage::GetCollection() {
+	D_ASSERT(!commit_rows);
 	return *row_groups->collection;
 }
 
 OptimisticWriteCollection &LocalTableStorage::GetPrimaryCollection() {
+	D_ASSERT(!commit_rows);
 	return *row_groups;
 }
 
@@ -789,27 +978,20 @@ void LocalStorage::Flush(Context &context, DataTable &table, LocalTableStorage &
 		storage.Rollback();
 		return;
 	}
-	if (storage.GetCollection().GetTotalRows() <= storage.deleted_rows) {
+	const auto append_count = storage.GetCommitCount();
+	if (append_count == 0) {
 		// all rows that we added were deleted
 		// rollback any partial blocks that are still outstanding
 		storage.Rollback();
 		return;
 	}
 
-	auto append_count = storage.GetCollection().GetTotalRows() - storage.deleted_rows;
-
 	TableAppendState append_state;
 	table.AppendLock(transaction, append_state);
 	// until PushAppend, a returned error means the shared state was restored; anything thrown invalidates
 	ErrorData error;
 	try {
-		if (storage.IsBulkAppend() ||
-		    (append_state.row_start == 0 && storage.deleted_rows == 0 && !storage.WritesToDisk())) {
-			// bulk append (at least one full row group, no deletes): move over the storage directly.
-			// Appends to an empty table are also merged directly if the table cannot be written to
-			// disk (temporary / in-memory / read-only, e.g. WAL replay of a read-only attach) -
-			// there are no optimistically written blocks to manage, and merging avoids re-appending
-			// row by row.
+		if (storage.MovesRowGroups(NumericCast<idx_t>(append_state.row_start))) {
 			// first flush any outstanding blocks
 			storage.FlushBlocks(context);
 			// Append to the indexes.
@@ -876,18 +1058,22 @@ void LocalStorage::FlushBulkAppendBlocksAndSync(Context &context, AttachedDataba
 	}
 }
 
+void LocalStorage::PrepareCommit() {
+	auto remaining_size = COMMIT_ROWS_MAX_SIZE;
+	for (auto &storage : table_manager.GetEntries()) {
+		remaining_size -= storage->PrepareCommit(remaining_size);
+	}
+}
+
 void LocalStorage::Commit(Context &context, optional_ptr<StorageCommitState> commit_state) {
 	// commit local storage
 	// iterate over all entries in the table storage map and commit them
 	// after this, the local storage is no longer required and can be cleared
 	auto table_storage = table_manager.MoveEntries();
 	for (auto &entry : table_storage) {
-		// release transaction-local append indexes before flushing into the global indexes
-		entry.second->GetAppendIndexes().Clear();
-	}
-	for (auto &entry : table_storage) {
 		auto storage = entry.second.get();
 		D_ASSERT(RefersToSameObject(entry.first, storage->table_ref));
+		D_ASSERT(storage->GetAppendIndexes().Empty());
 		Flush(context, storage->table_ref, *storage, commit_state);
 		entry.second.reset();
 	}

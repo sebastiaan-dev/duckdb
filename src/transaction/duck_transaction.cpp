@@ -233,6 +233,18 @@ static void RevertCommitState(unique_ptr<StorageCommitState> &commit_state) noex
 	}
 }
 
+ErrorData DuckTransaction::PrepareLocalStorage(ClientContext &context) noexcept {
+	try {
+		auto &profiler = QueryProfiler::Get(context.GetContext());
+		auto commit_timer = profiler.StartTimer<MetricStorageCommitLocalStorageLatency>();
+		storage->PrepareCommit();
+		commit_timer.EndTimer();
+		return ErrorData();
+	} catch (std::exception &ex) {
+		return ErrorData(ex);
+	}
+}
+
 ErrorData DuckTransaction::AppendLocalStorage(ClientContext &context, AttachedDatabase &db,
                                               unique_ptr<StorageCommitState> &commit_state) noexcept {
 	ErrorData error_data;

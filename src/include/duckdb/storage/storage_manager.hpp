@@ -100,6 +100,8 @@ public:
 	void WALFinishCheckpoint(unique_lock<mutex> &commit_lock);
 	//! Acquires commit_lock
 	unique_lock<mutex> GetCommitLock();
+	//! Acquires commit_copy_lock
+	unique_lock<mutex> GetCommitCopyLock();
 
 	//! Returns the database file path
 	string GetDBPath() const {
@@ -235,6 +237,8 @@ protected:
 	unique_ptr<WriteAheadLog> wal;
 	//! Held by every commit with changes from its append to its commit or revert, and by a checkpoint at start and end
 	mutex commit_lock;
+	//! Held while a commit copies rows, so that one copy at a time pins blocks. Released before commit_lock is taken
+	mutex commit_copy_lock;
 	//! Whether or not the database is opened in read-only mode
 	bool read_only;
 	//! When loading a database, we do not yet set the wal-field. Therefore, GetWriteAheadLog must

@@ -1,0 +1,123 @@
+# name: test/sql/transactions/commit_small_appends_written_blocks.test
+# description: A commit frees the blocks that a statement wrote for rows it does not move
+# group: [transactions]
+
+require skip_reload
+
+require exact_vector_size 2048
+
+require block_size 262144
+
+require no_alternative_verify
+
+statement ok
+SET threads = 1
+
+foreach alter false true
+
+statement ok
+ATTACH '{TEST_DIR}/commit_small_appends_blocks_{alter}.db' AS db (ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE TABLE db.t (i INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO db.t VALUES (-1, 'x')
+
+loop k 0 10
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO db.t SELECT i, repeat(md5(i::VARCHAR) || md5((i + 1)::VARCHAR), 8) FROM range(2048) r(i)
+
+statement ok
+DELETE FROM db.t WHERE i > 0
+
+onlyif alter=true
+statement ok
+ALTER TABLE db.t ALTER i TYPE BIGINT
+
+statement ok
+COMMIT
+
+onlyif alter=true
+statement ok
+ALTER TABLE db.t ALTER i TYPE INTEGER
+
+statement ok
+CHECKPOINT db
+
+endloop
+
+query II
+SELECT count(*), sum(length(s)) FROM db.t
+----
+11	5121
+
+query I
+SELECT total_blocks - free_blocks < 8 FROM pragma_database_size() WHERE database_name = 'db'
+----
+true
+
+statement ok
+DETACH db
+
+endloop
+
+statement ok
+SET threads = 4
+
+statement ok
+ATTACH '{TEST_DIR}/commit_small_appends_blocks_source.db' AS src (ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE TABLE src.s AS SELECT i, hash(i) AS a, hash(i + 1000000) AS b, hash(i + 2000000) AS c FROM range(204800) r(i)
+
+statement ok
+ATTACH '{TEST_DIR}/commit_small_appends_blocks_batch.db' AS db (ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE TABLE db.t (i INTEGER, a UBIGINT, b UBIGINT, c UBIGINT)
+
+statement ok
+INSERT INTO db.t VALUES (-1, 1, 1, 1)
+
+loop k 0 20
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO db.t SELECT * FROM src.s WHERE i % 2048 < 20
+
+statement ok
+ALTER TABLE db.t ADD COLUMN x{k} INTEGER
+
+statement ok
+COMMIT
+
+statement ok
+ALTER TABLE db.t DROP COLUMN x{k}
+
+endloop
+
+query II
+SELECT count(*), sum(i) FROM db.t
+----
+40001	4055419999
+
+statement ok
+DELETE FROM db.t WHERE i >= 0
+
+statement ok
+CHECKPOINT db
+
+statement ok
+CHECKPOINT db
+
+query I
+SELECT used_blocks < 8 FROM pragma_database_size() WHERE database_name = 'db'
+----
+true

@@ -39,6 +39,7 @@ class Vector;
 class WriteAheadLog;
 struct ColumnFetchState;
 struct LocalAppendState;
+struct LocalCommitRows;
 struct ParallelCollectionScanState;
 struct TableAppendState;
 struct TransactionData;
@@ -119,9 +120,15 @@ public:
 	bool WritesToDisk() const;
 	//! Whether this storage holds optimistically written (flushed) row groups
 	bool HasFlushedRowGroups() const;
+	//! Whether the commit moves the row groups into a table with this next row id, instead of copying the rows
+	bool MovesRowGroups(idx_t next_row_id) const;
 	void Rollback();
 	idx_t EstimatedSize() const;
 
+	//! Does the part of the commit that needs no commit lock. Returns the size of the rows it copied
+	idx_t PrepareCommit(idx_t max_size);
+	//! The number of rows that the commit appends to the table
+	idx_t GetCommitCount() const;
 	//! Appends to the table's indexes at commit. A returned error means the indexes were restored.
 	ErrorData AppendToIndexes(DuckTransaction &transaction, TableAppendState &append_state);
 	//! Appends to the table at commit. A returned error means the table and its indexes were restored.
@@ -156,6 +163,15 @@ public:
 	}
 
 private:
+	//! Copies the rows, returns null if that can need more memory than the given size
+	unique_ptr<LocalCommitRows> CopyRows(idx_t max_size) const;
+	//! Calls the function with every chunk of the rows to commit, until it returns false
+	template <class FUNC>
+	void ScanCommitRows(DuckTransaction &transaction, FUNC &&function);
+
+private:
+	//! The rows of a small storage after PrepareCommit. The primary collection is empty then
+	unique_ptr<LocalCommitRows> commit_rows;
 	//! The transaction-local indexes, shared with the storage of the next version of the table after an ALTER
 	shared_ptr<LocalStorageIndexes> indexes;
 	mutex collections_lock;
@@ -249,6 +265,8 @@ public:
 	void Update(Context &context, DataTable &table, DuckTableEntry &table_entry, Vector &row_ids,
 	            const vector<PhysicalIndex> &column_ids, DataChunk &data);
 
+	//! Prepares Commit, before the commit lock is taken
+	void PrepareCommit();
 	//! Commits the local storage, writing it to the WAL and completing the commit
 	void Commit(Context &context, optional_ptr<StorageCommitState> commit_state);
 	//! Rollback the local storage

@@ -1,0 +1,403 @@
+# name: test/sql/transactions/commit_small_appends.test
+# description: Commits that append a few rows
+# group: [transactions]
+
+require skip_reload
+
+require vector_size 2048
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown
+
+statement ok
+SET checkpoint_threshold = '1TB'
+
+statement ok
+ATTACH ':memory:' AS other
+
+foreach db disk mem
+
+onlyif db=disk
+statement ok
+ATTACH '{TEST_DIR}/commit_small_appends.db' AS disk
+
+onlyif db=mem
+statement ok
+ATTACH ':memory:' AS mem
+
+statement ok
+USE {db}
+
+statement ok
+CREATE SEQUENCE seq START 1000
+
+statement ok
+CREATE TABLE t (i INTEGER PRIMARY KEY, s VARCHAR, d DECIMAL(18, 3), h HUGEINT, n INTEGER DEFAULT 42, q BIGINT DEFAULT nextval('seq'))
+
+statement ok
+INSERT INTO t (i, s) VALUES (-1, 'first')
+
+# deleted and updated rows
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t (i, s, d, h) SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE 'a string that is not inlined ' || i END, i / 8, i::HUGEINT * 100000000000000000000 FROM range(100) r(i)
+
+statement ok
+DELETE FROM t WHERE i % 10 = 0
+
+statement ok
+UPDATE t SET s = 'updated', n = NULL WHERE i % 10 = 1
+
+statement ok
+INSERT INTO t (i, s) VALUES (0, 'again'), (100, NULL)
+
+statement ok
+COMMIT
+
+query IIIIIIIII
+SELECT count(*), sum(i), count(s), count(*) FILTER (WHERE s = 'updated'), max(s), sum(d), sum(h), sum(n), count(DISTINCT q) FROM t
+----
+93	4599	65	10	updated	562.500	450000000000000000000000	3486	93
+
+# updated rows
+statement ok
+CREATE TABLE updated (i INTEGER, s VARCHAR, n DOUBLE)
+
+statement ok
+INSERT INTO updated VALUES (-1, 'first', 0.5)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO updated SELECT i, 'a string that is not inlined ' || i, i FROM range(1000) r(i)
+
+statement ok
+UPDATE updated SET s = 'updated ' || i, n = NULL WHERE i % 2 = 0
+
+statement ok
+INSERT INTO updated SELECT i, NULL, i FROM range(1000, 1010) r(i)
+
+statement ok
+UPDATE updated SET s = 'updated twice', n = -1 WHERE i % 4 = 0
+
+statement ok
+COMMIT
+
+query IIIIII
+SELECT count(*), sum(i), count(*) FILTER (WHERE s = 'updated ' || i), count(*) FILTER (WHERE s = 'updated twice'), count(*) FILTER (WHERE s = 'a string that is not inlined ' || i), sum(n) FROM updated
+----
+1011	509544	250	253	500	256780.5
+
+# types
+statement ok
+CREATE TABLE all_types AS SELECT COLUMNS(lambda c: NOT regexp_matches(c, 'array|struct|map|union|tuple|geo')) FROM test_all_types() LIMIT 0
+
+loop k 0 3
+
+statement ok
+INSERT INTO all_types SELECT COLUMNS(lambda c: NOT regexp_matches(c, 'array|struct|map|union|tuple|geo')) FROM test_all_types()
+
+endloop
+
+query II
+SELECT count(*), count(bignum) FROM all_types
+----
+9	6
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT * FROM all_types EXCEPT SELECT COLUMNS(lambda c: NOT regexp_matches(c, 'array|struct|map|union|tuple|geo')) FROM test_all_types())
+----
+0
+
+# sizes around the limits
+foreach rows 1 2047 2048 2049 5000
+
+statement ok
+CREATE TABLE sizes (i BIGINT PRIMARY KEY, s VARCHAR, l INTEGER[], st STRUCT(a INTEGER, b VARCHAR))
+
+statement ok
+CREATE TABLE flat (i BIGINT PRIMARY KEY, s VARCHAR, b BLOB, x DOUBLE, u UUID)
+
+statement ok
+INSERT INTO sizes VALUES (-1, 'x', [1], {'a': 1, 'b': 'y'})
+
+statement ok
+INSERT INTO flat (i, s) VALUES (-1, 'x')
+
+statement ok
+INSERT INTO sizes SELECT i, 's' || i, [i, NULL], {'a': i, 'b': 'b' || i} FROM range({rows}) r(i)
+
+statement ok
+INSERT INTO flat SELECT i, 's' || i, ('b' || i)::BLOB, i / 2, '00000000-0000-0000-0000-000000000001' FROM range({rows}) r(i)
+
+statement ok
+INSERT INTO flat (i, s) SELECT {rows} + i, repeat('long', 250) || i FROM range({rows}) r(i)
+
+query I
+SELECT (count(*), sum(i), sum(length(s)), sum(l[1]), count(l[2]), sum(st.a), max(length(st.b))) = (SELECT ({rows} + 1, sum(i) - 1, sum(length('s' || i)) + 1, sum(i) + 1, 0, sum(i) + 1, max(length('b' || i))) FROM range({rows}) r(i)) FROM sizes
+----
+true
+
+query I
+SELECT (count(*), sum(i), sum(length(s)), count(b), sum(x), count(u)) = (SELECT (2 * {rows} + 1, sum(i) + sum(i + {rows}) - 1, sum(length('s' || i)) + sum(1000 + length(i::VARCHAR)) + 1, {rows}, sum(i / 2), {rows}) FROM range({rows}) r(i)) FROM flat
+----
+true
+
+query I
+SELECT s = 's' || i FROM flat WHERE i = {rows} - 1
+----
+true
+
+statement error
+INSERT INTO flat (i) VALUES ({rows} - 1)
+----
+Duplicate key
+
+statement ok
+DROP TABLE sizes
+
+statement ok
+DROP TABLE flat
+
+endloop
+
+# several tables
+statement ok
+CREATE TABLE parent (i INTEGER PRIMARY KEY, s VARCHAR UNIQUE)
+
+statement ok
+CREATE TABLE child (i INTEGER PRIMARY KEY, p INTEGER REFERENCES parent (i))
+
+statement ok
+CREATE TABLE plain (i INTEGER)
+
+statement ok
+CREATE TABLE kv (k INTEGER PRIMARY KEY, v VARCHAR UNIQUE)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO kv VALUES (1, 'one'), (2, 'two')
+
+statement ok
+INSERT INTO parent VALUES (1, 'one'), (2, 'two')
+
+statement ok
+INSERT INTO child VALUES (10, 1), (20, 2), (30, 2)
+
+statement ok
+INSERT INTO plain FROM range(5)
+
+statement ok
+COMMIT
+
+# the same keys again
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM child WHERE i = 30
+
+statement ok
+INSERT INTO child VALUES (30, 1), (40, 2)
+
+statement ok
+INSERT INTO parent VALUES (3, 'three')
+
+statement ok
+INSERT INTO kv VALUES (2, 'new two'), (3, 'three') ON CONFLICT (k) DO UPDATE SET v = excluded.v
+
+statement ok
+MERGE INTO plain USING (SELECT range AS i FROM range(3, 8)) source USING (i) WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT
+
+statement ok
+COMMIT
+
+query III
+SELECT (SELECT list((i, s) ORDER BY i) FROM parent), (SELECT list((i, p) ORDER BY i) FROM child), (SELECT list(i ORDER BY i) FROM plain)
+----
+[(1, one), (2, two), (3, three)]	[(10, 1), (20, 2), (30, 1), (40, 2)]	[0, 1, 2, 5, 6, 7]
+
+query II
+SELECT * FROM kv ORDER BY k
+----
+1	one
+2	new two
+3	three
+
+# a commit that fails
+foreach first,second parent,child child,parent
+
+statement ok con1
+USE {db}
+
+statement ok con2
+USE {db}
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO parent SELECT i, 's' || i FROM range(100, 200) r(i)
+
+statement ok con1
+INSERT INTO child SELECT i, 1 FROM range(100, 200) r(i)
+
+statement ok con1
+INSERT INTO plain FROM range(100, 200)
+
+statement ok con2
+INSERT INTO {first} (i) VALUES (150)
+
+statement error con1
+COMMIT
+----
+duplicate key
+
+query II
+SELECT (SELECT count(*) FROM parent) + (SELECT count(*) FROM child), (SELECT count(*) FROM plain)
+----
+8	6
+
+statement ok
+INSERT INTO {second} (i) SELECT i FROM range(100, 200) r(i)
+
+statement ok
+DELETE FROM {second} WHERE i >= 100
+
+statement ok
+DELETE FROM {first} WHERE i >= 100
+
+endloop
+
+# an altered table
+statement ok
+CREATE TABLE altered (i INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO altered VALUES (0, 'zero')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO altered VALUES (1, '11'), (2, '22'), (3, '33')
+
+statement ok
+DELETE FROM altered WHERE i = 2
+
+statement ok
+ALTER TABLE altered ADD COLUMN n INTEGER DEFAULT 7
+
+statement ok
+INSERT INTO altered VALUES (4, '44', 8)
+
+statement ok
+ALTER TABLE altered ALTER i TYPE BIGINT USING i * 10
+
+statement ok
+ALTER TABLE altered DROP COLUMN s
+
+statement ok
+INSERT INTO altered VALUES (50, 9)
+
+statement ok
+CREATE UNIQUE INDEX idx ON altered (i)
+
+statement ok
+INSERT INTO altered VALUES (60, 10)
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM altered ORDER BY i
+----
+0	7
+10	7
+30	7
+40	8
+50	9
+60	10
+
+statement error
+INSERT INTO altered VALUES (60, 10)
+----
+Duplicate key
+
+# a dropped table
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO plain VALUES (8)
+
+statement ok
+DELETE FROM plain WHERE i = 8
+
+statement ok
+INSERT INTO altered VALUES (70, 11)
+
+statement ok
+DROP TABLE altered
+
+statement ok
+INSERT INTO child VALUES (50, 3)
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO child VALUES (60, 3)
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TEMPORARY TABLE tmp (i INTEGER PRIMARY KEY)
+
+loop i 0 3
+
+statement ok
+INSERT INTO tmp VALUES ({i})
+
+endloop
+
+query I
+SELECT list(i ORDER BY i) FROM tmp
+----
+[0, 1, 2]
+
+statement ok
+DROP TABLE tmp
+
+onlyif db=disk
+statement ok
+USE other
+
+onlyif db=disk
+statement ok
+DETACH disk
+
+onlyif db=disk
+statement ok
+ATTACH '{TEST_DIR}/commit_small_appends.db' AS disk
+
+query III
+SELECT (SELECT list((i, s) ORDER BY i) FROM {db}.parent), (SELECT list((i, p) ORDER BY i) FROM {db}.child), (SELECT list(i ORDER BY i) FROM {db}.plain)
+----
+[(1, one), (2, two), (3, three)]	[(10, 1), (20, 2), (30, 1), (40, 2), (50, 3)]	[0, 1, 2, 5, 6, 7]
+
+query IIIIIIIII
+SELECT count(*), sum(i), count(s), count(*) FILTER (WHERE s = 'updated'), max(s), sum(d), sum(h), sum(n), count(DISTINCT q) FROM {db}.t
+----
+93	4599	65	10	updated	562.500	450000000000000000000000	3486	93
+
+endloop
